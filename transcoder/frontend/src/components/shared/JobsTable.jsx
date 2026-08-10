@@ -15,6 +15,7 @@ import ContentCopyIcon from '@mui/icons-material/ContentCopy'
 import FileCopyIcon from '@mui/icons-material/FileCopy'
 import EditIcon from '@mui/icons-material/Edit'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
+import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord'
 import { listJobs, getJob, getJobLogs, deleteJob, stopVodJob, stopLiveChannel } from '../../api/transcoder'
 
 const STATUS_COLORS = {
@@ -180,6 +181,9 @@ function JobDetailDialog({ open, jobId, onClose }) {
             <DetailsGrid>
               <DetailRow label="Input Type" value={job.input_type} />
               <DetailRow label="Input URL" value={job.input_url} mono />
+              {job.type === 'LIVE' && (
+                <DetailRow label="Loop Input" value={job.loop_input ? 'Enabled' : 'Disabled'} />
+              )}
               <DetailRow label="Subtitle URL" value={job.subtitle_url} mono />
               <DetailRow label="Subtitle Language" value={job.subtitle_language} />
             </DetailsGrid>
@@ -351,6 +355,7 @@ function buildCopyConfig(job) {
   if (job.local_path) base.local_path = job.local_path
   if (job.mediapackage_url) { base.mediapackage_url = job.mediapackage_url; base.mediapackage_user = job.mediapackage_user }
   if (job.rtmp_output_url) base.rtmp_output_url = job.rtmp_output_url
+  if (job.type === 'LIVE') base.loop_input = !!job.loop_input
   if (job.subtitle_url) { base.subtitle_url = job.subtitle_url; base.subtitle_language = job.subtitle_language }
   if (job.clips?.length) base.clips = job.clips.map(c => ({ start_timecode: c.start_timecode, end_timecode: c.end_timecode, clip_order: c.clip_order }))
   if (job.esam_enabled) { base.esam_enabled = true; base.esam_scc_xml = job.esam_scc_xml; base.esam_mcc_xml = job.esam_mcc_xml }
@@ -359,6 +364,7 @@ function buildCopyConfig(job) {
 
 function buildVodPrefill(job) {
   return {
+    mode: 'clone',
     input: {
       channel_name: job.name || '',
       input_type: (job.input_type || 'FILE').toUpperCase(),
@@ -397,12 +403,18 @@ function buildVodPrefill(job) {
   }
 }
 
-function buildLivePrefill(job) {
+/** `mode: 'edit'` makes the Live form update this same job (preserving its id);
+ *  `mode: 'clone'` seeds a brand-new job from its config. */
+function buildLivePrefill(job, mode = 'clone') {
   return {
+    mode,
+    jobId: mode === 'edit' ? job.job_id : undefined,
+    wasRunning: job.status === 'RUNNING',
     input: {
       channel_name: job.name || '',
       input_type: (job.input_type || 'RTMP').toUpperCase(),
       input_url: job.input_url || '',
+      loop_input: !!job.loop_input,
     },
     output: {
       output_type: (job.output_type || 'HLS').toUpperCase(),
@@ -445,10 +457,40 @@ function RunningCell({ progressPct }) {
   )
 }
 
-function CompletedCell({ completedAt, startedAt, status, progressPct }) {
-  if (status === 'RUNNING') return <RunningCell progressPct={progressPct} />
+/** Live channels have no known end, so there is no meaningful percentage —
+ *  show a running indicator instead of a progress bar. */
+function LiveRunningCell({ startedAt, loopActive }) {
+  return (
+    <Box sx={{ minWidth: 110 }}>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+        <FiberManualRecordIcon
+          color="success"
+          sx={{ fontSize: 10, animation: 'pulse 1.5s infinite' }}
+        />
+        <Typography variant="caption" sx={{ fontWeight: 600 }}>In Progress</Typography>
+        {loopActive && <Chip label="LOOP" size="small" color="secondary" sx={{ height: 16, fontSize: 9 }} />}
+      </Box>
+      {startedAt && (
+        <Typography variant="caption" color="text.secondary">
+          Uptime: {secsToHMS((Date.now() - new Date(startedAt)) / 1000)}
+        </Typography>
+      )}
+    </Box>
+  )
+}
+
+function CompletedCell({ completedAt, startedAt, status, progressPct, type, loopActive }) {
+  if (status === 'RUNNING') {
+    return type === 'LIVE'
+      ? <LiveRunningCell startedAt={startedAt} loopActive={loopActive} />
+      : <RunningCell progressPct={progressPct} />
+  }
+  if (status === 'PENDING') {
+    return <Typography variant="caption" color="text.secondary">Pending…</Typography>
+  }
   if (!completedAt) return <Typography variant="caption" color="text.secondary">—</Typography>
   const d = new Date(completedAt)
+  const isLive = type === 'LIVE'
   return (
     <Box>
       <Typography variant="caption" display="block">
@@ -456,14 +498,14 @@ function CompletedCell({ completedAt, startedAt, status, progressPct }) {
       </Typography>
       {startedAt && (
         <Typography variant="caption" color="text.secondary">
-          Transcode duration: {secsToHMS((d - new Date(startedAt)) / 1000)}
+          {isLive ? 'On air for' : 'Transcode duration'}: {secsToHMS((d - new Date(startedAt)) / 1000)}
         </Typography>
       )}
     </Box>
   )
 }
 
-export default function JobsTable({ onClone }) {
+export default function JobsTable({ onOpenInForm }) {
   const [jobs, setJobs] = useState([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
@@ -527,27 +569,23 @@ export default function JobsTable({ onClone }) {
   const handleClone = async (job) => {
     try {
       const fullJob = await getJob(job.job_id)
-      const prefillData = job.type === 'VOD' ? buildVodPrefill(fullJob) : buildLivePrefill(fullJob)
-      onClone && onClone(job.type, prefillData)
+      const prefillData = job.type === 'VOD'
+        ? buildVodPrefill(fullJob)
+        : buildLivePrefill(fullJob, 'clone')
+      onOpenInForm && onOpenInForm(job.type, prefillData)
     } catch (e) {
       alert(`Clone failed: ${e.message}`)
     }
   }
 
+  // Edit opens the Live form bound to this job id. The channel keeps running
+  // until the user saves — the backend then stops it, applies the new settings
+  // to the SAME job record, and restarts it. Nothing is stopped just to look
+  // at the config, and no duplicate job is ever created.
   const handleEdit = async (job) => {
-    if (job.status === 'RUNNING') {
-      if (!window.confirm(`Stop "${job.name}" and edit its configuration?`)) return
-      try {
-        await stopLiveChannel(job.job_id)
-      } catch (e) {
-        alert(`Stop failed: ${e.message}`)
-        return
-      }
-    }
     try {
       const fullJob = await getJob(job.job_id)
-      const prefillData = buildLivePrefill(fullJob)
-      onClone && onClone('LIVE', prefillData)
+      onOpenInForm && onOpenInForm('LIVE', buildLivePrefill(fullJob, 'edit'))
     } catch (e) {
       alert(`Edit failed: ${e.message}`)
     }
@@ -593,7 +631,7 @@ export default function JobsTable({ onClone }) {
                 <TableCell>Output</TableCell>
                 <TableCell>Playback URL</TableCell>
                 <TableCell>Created</TableCell>
-                <TableCell>Completed / Progress</TableCell>
+                <TableCell>Completed / Status</TableCell>
                 <TableCell align="right">Actions</TableCell>
               </TableRow>
             </TableHead>
@@ -643,7 +681,14 @@ export default function JobsTable({ onClone }) {
                     <Typography variant="caption">{job.created_at ? new Date(job.created_at).toLocaleString() : '—'}</Typography>
                   </TableCell>
                   <TableCell sx={{ minWidth: 130 }}>
-                    <CompletedCell completedAt={job.completed_at} startedAt={job.started_at} status={job.status} progressPct={job.progress_pct} />
+                    <CompletedCell
+                      completedAt={job.completed_at}
+                      startedAt={job.started_at}
+                      status={job.status}
+                      progressPct={job.progress_pct}
+                      type={job.type}
+                      loopActive={job.loop_active ?? job.loop_input}
+                    />
                   </TableCell>
                   <TableCell align="right">
                     <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 0.5 }}>
@@ -701,7 +746,10 @@ export default function JobsTable({ onClone }) {
       <LogsDialog open={!!logsJob} jobId={logsJob?.job_id} jobStatus={logsJob?.status} onClose={() => setLogsJob(null)} />
       <JobDetailDialog open={!!detailJobId} jobId={detailJobId} onClose={() => setDetailJobId(null)} />
 
-      <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
+      <style>{`
+        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+      `}</style>
     </Box>
   )
 }

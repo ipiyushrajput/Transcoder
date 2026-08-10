@@ -1,4 +1,5 @@
 import os
+import time
 import uuid
 import shutil
 import logging
@@ -11,11 +12,19 @@ from concurrent.futures import ThreadPoolExecutor
 
 from s3_uploader import build_s3_client, start_live_upload_watcher
 from av1_utils import is_av1, variants_use_av1, av1_video_args
+from hls_input import resolve_live_input, should_loop
 
 _live_channels = {}
 _live_locks = {}
 _executor = ThreadPoolExecutor(max_workers=10)
 _channel_log_paths = {}  # channel_id -> log_path (survives cleanup for log retrieval)
+
+# Loop supervision: a run shorter than this is treated as a failed start rather
+# than a source that genuinely played to its end, so a broken input cannot spin
+# in a hot restart loop.
+_MIN_HEALTHY_RUN_SECONDS = 5.0
+_MAX_CONSECUTIVE_FAST_RESTARTS = 5
+_RESTART_BACKOFF_SECONDS = 2.0
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _LOGS_DIR = os.path.join(_BACKEND_DIR, "logs")
@@ -50,8 +59,15 @@ def build_live_hls_command(
     hls_flags: str = "delete_segments+append_list",
     ffmpeg_path: str = "ffmpeg",
     input_type: str = "HLS",
+    loop_input: bool = False,
 ) -> List[str]:
-    """Build FFmpeg command for live HLS output."""
+    """Build FFmpeg command for live HLS output.
+
+    `loop_input` restarts a finite source from the beginning when it ends
+    (-stream_loop -1), so the live output keeps running indefinitely. Callers
+    decide whether looping applies (see hls_input.should_loop); this builder
+    just emits the flag.
+    """
     num = len(variants)
 
     filter_parts = [f"[0:v]split={num}{''.join(f'[v{i}]' for i in range(num))}"]
@@ -68,15 +84,24 @@ def build_live_hls_command(
 
     cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "warning"]
 
-    # Input-specific flags
-    if input_type in ("RTMP", "SRT"):
-        cmd.extend(["-re"])
-    elif input_type in ("HLS", "HTTP"):
-        cmd.extend(["-re"])
+    # Read the input at its native frame rate. This is essential for a LIVE
+    # output: without -re, a file or VOD playlist is transcoded as fast as the
+    # CPU allows, so a 3s clip can emit hours of "live" segments in seconds
+    # (and looping makes it unbounded). Live transports pace themselves, but
+    # -re is harmless there and keeps one consistent path.
+    cmd.extend(["-re"])
 
     # For RTMP/SRT, avoid reconnect issues
     if input_type == "SRT":
         cmd.extend(["-fflags", "+genpts"])
+
+    if loop_input:
+        # -stream_loop must precede -i. +genpts keeps timestamps monotonic
+        # across the wrap point so the HLS muxer does not see time going
+        # backwards when the source restarts.
+        if input_type != "SRT":
+            cmd.extend(["-fflags", "+genpts"])
+        cmd.extend(["-stream_loop", "-1"])
 
     cmd.extend(["-i", input_url])
     cmd.extend(["-filter_complex", filter_complex])
@@ -189,15 +214,19 @@ def build_live_rtmp_passthrough_command(
     input_url: str,
     rtmp_output_url: str,
     ffmpeg_path: str = "ffmpeg",
+    loop_input: bool = False,
 ) -> List[str]:
     """Simple RTMP passthrough / re-stream command."""
-    return [
-        ffmpeg_path, "-y", "-hide_banner", "-re",
+    cmd = [ffmpeg_path, "-y", "-hide_banner", "-re"]
+    if loop_input:
+        cmd.extend(["-fflags", "+genpts", "-stream_loop", "-1"])
+    cmd.extend([
         "-i", input_url,
         "-c", "copy",
         "-f", "flv",
         rtmp_output_url,
-    ]
+    ])
+    return cmd
 
 
 def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
@@ -241,17 +270,39 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     if not variants:
         return {"success": False, "error": "No output variants specified"}
 
+    # Resolve an ABR master playlist down to its highest-quality variant so
+    # FFmpeg reads one media playlist directly instead of re-fetching the
+    # master. Failures here degrade to the original URL (never block a start).
+    resolution = resolve_live_input(input_url, input_type)
+    for warn in resolution.get("warnings", []):
+        logging.warning(f"[LIVE:{name}] {warn}")
+    if resolution.get("is_master") and resolution.get("selected_variant"):
+        sel = resolution["selected_variant"]
+        logging.info(f"[LIVE:{name}] ABR master resolved -> {sel.get('resolution')} "
+                     f"({sel.get('bandwidth')} bps): {resolution['url']}")
+    source_url = resolution.get("url") or input_url
+
+    # Looping only applies to a source that actually ends.
+    loop_requested = bool(channel_config.get("loop_input", False))
+    loop_active = should_loop(loop_requested, input_type, resolution.get("finite"))
+    if loop_requested and not loop_active:
+        logging.info(f"[LIVE:{name}] Loop input requested but the source is continuous; "
+                     f"looping not applied.")
+    elif loop_active:
+        logging.info(f"[LIVE:{name}] Loop input enabled — source will restart on end.")
+
     # Build command
     if output_type == "RTMP":
         rtmp_url = channel_config.get("rtmp_output_url", "")
         if not rtmp_url:
             return {"success": False, "error": "RTMP output URL required"}
-        ffmpeg_cmd = build_live_rtmp_passthrough_command(input_url, rtmp_url, ffmpeg_path)
+        ffmpeg_cmd = build_live_rtmp_passthrough_command(
+            source_url, rtmp_url, ffmpeg_path, loop_input=loop_active)
     else:
         hls_list_size = int(channel_config.get("hls_list_size", 6))
         hls_flags = channel_config.get("hls_flags", "delete_segments+append_list")
         ffmpeg_cmd = build_live_hls_command(
-            input_url=input_url,
+            input_url=source_url,
             output_dir=output_dir,
             variants=variants,
             segment_size=segment_size,
@@ -261,6 +312,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             hls_flags=hls_flags,
             ffmpeg_path=ffmpeg_path,
             input_type=input_type,
+            loop_input=loop_active,
         )
 
     safe_name = _sanitize_filename(name)
@@ -305,6 +357,14 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "status": "RUNNING",
         "master_filename": master_filename,
         "output_type": output_type,
+        # Loop supervision state (see _monitor_live_channel).
+        "loop": loop_active,
+        "loop_requested": loop_requested,
+        "ffmpeg_cmd": ffmpeg_cmd,
+        "ffmpeg_cwd": ff_cwd,
+        "restart_count": 0,
+        "manual_stop": False,
+        "source_url": source_url,
     }
 
     if db_update_callback:
@@ -352,33 +412,93 @@ def _stop_watchers(pinfo: dict):
         logging.warning(f"Watcher stop error: {e}")
 
 
+def _relaunch_ffmpeg(pinfo: dict, name: str):
+    """Start a fresh FFmpeg for a looping channel, appending to its log."""
+    with open(pinfo["log_path"], "a", errors="replace") as log_f:
+        log_f.write(f"\n--- Loop restart #{pinfo['restart_count']} "
+                    f"{datetime.utcnow().isoformat()} ---\n")
+        log_f.flush()
+        return subprocess.Popen(pinfo["ffmpeg_cmd"], stdout=log_f, stderr=log_f,
+                                cwd=pinfo.get("ffmpeg_cwd"))
+
+
 def _monitor_live_channel(channel_id: str, db_update_callback=None):
-    """Monitor live channel until it ends (usually externally stopped)."""
-    pinfo = _live_channels.get(channel_id)
-    if not pinfo:
-        return
+    """Supervise a live channel until it is stopped or ends for good.
 
-    process = pinfo["process"]
-    name = pinfo["channel_config"].get("name", channel_id)
+    With "Loop input" enabled, FFmpeg's own -stream_loop handles most finite
+    sources seamlessly. This supervisor is the backstop for inputs where
+    -stream_loop is not honoured (some HLS/VOD demuxers): if the process exits
+    on its own while looping is active, the source is restarted from the
+    beginning so the live output continues.
 
-    try:
-        process.wait()
-    except Exception as e:
-        logging.error(f"[LIVE:{name}] Wait error: {e}")
-        return
+    A run shorter than _MIN_HEALTHY_RUN_SECONDS counts as a failed start rather
+    than a completed pass; after _MAX_CONSECUTIVE_FAST_RESTARTS of those in a
+    row the channel is marked FAILED instead of spinning.
+    """
+    consecutive_fast = 0
 
-    if channel_id not in _live_channels:
-        return
+    while True:
+        pinfo = _live_channels.get(channel_id)
+        if not pinfo:
+            return
+        process = pinfo["process"]
+        name = pinfo["channel_config"].get("name", channel_id)
+        run_started = time.monotonic()
 
-    returncode = process.returncode
+        try:
+            process.wait()
+        except Exception as e:
+            logging.error(f"[LIVE:{name}] Wait error: {e}")
+            return
+
+        ran_for = time.monotonic() - run_started
+        returncode = process.returncode
+
+        pinfo = _live_channels.get(channel_id)
+        if not pinfo or pinfo.get("manual_stop"):
+            return  # stop_live_channel owns teardown
+
+        # ---- loop restart path -------------------------------------------
+        if pinfo.get("loop"):
+            consecutive_fast = consecutive_fast + 1 if ran_for < _MIN_HEALTHY_RUN_SECONDS else 0
+            if consecutive_fast > _MAX_CONSECUTIVE_FAST_RESTARTS:
+                logging.error(
+                    f"[LIVE:{name}] Loop restart aborted: {consecutive_fast} consecutive "
+                    f"failures in under {_MIN_HEALTHY_RUN_SECONDS}s (rc={returncode}). "
+                    f"Check the input.")
+            else:
+                if consecutive_fast:
+                    time.sleep(_RESTART_BACKOFF_SECONDS)
+                lock = _live_locks.get(channel_id)
+                if not lock:
+                    return
+                with lock:
+                    pinfo = _live_channels.get(channel_id)
+                    if not pinfo or pinfo.get("manual_stop"):
+                        return
+                    pinfo["restart_count"] += 1
+                    try:
+                        pinfo["process"] = _relaunch_ffmpeg(pinfo, name)
+                    except Exception as e:
+                        logging.error(f"[LIVE:{name}] Loop restart failed: {e}")
+                        break
+                    logging.info(f"[LIVE:{name}] Source ended (rc={returncode}); "
+                                 f"looped restart #{pinfo['restart_count']}")
+                    if db_update_callback:
+                        db_update_callback(channel_id, "RUNNING", pinfo["process"].pid)
+                continue  # supervise the new process
+
+        # ---- terminal path -----------------------------------------------
+        break
+
     lock = _live_locks.get(channel_id)
     if not lock:
         return
-
     with lock:
-        if channel_id not in _live_channels:
+        pinfo = _live_channels.get(channel_id)
+        if not pinfo or pinfo.get("manual_stop"):
             return
-        pinfo = _live_channels[channel_id]
+        name = pinfo["channel_config"].get("name", channel_id)
         _stop_watchers(pinfo)
 
         status = "COMPLETED" if returncode == 0 else "FAILED"
@@ -411,6 +531,12 @@ def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:
 
         process = pinfo["process"]
         name = pinfo["channel_config"].get("name", channel_id)
+
+        # Claim teardown before killing the process so the loop supervisor
+        # never mistakes a deliberate stop for a source that ran to its end
+        # and restarts it.
+        pinfo["manual_stop"] = True
+        pinfo["loop"] = False
 
         _stop_watchers(pinfo)
 
@@ -449,7 +575,13 @@ def get_live_channel_status(channel_id: str) -> dict:
         "status": pinfo.get("status", "RUNNING"),
         "started_at": pinfo.get("started_at"),
         "pid": pinfo["process"].pid if pinfo.get("process") else None,
-        "progress_pct": 0,  # Live streams have no known end
+        # Live has no known end, so there is no meaningful completion
+        # percentage — the UI shows "In Progress" instead of a progress bar.
+        "progress_pct": None,
+        "loop": pinfo.get("loop", False),
+        "loop_requested": pinfo.get("loop_requested", False),
+        "restart_count": pinfo.get("restart_count", 0),
+        "source_url": pinfo.get("source_url"),
     }
 
 

@@ -12,9 +12,9 @@ import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord'
 import LiveInputSection from './InputSection'
 import LiveOutputSection from './OutputSection'
 import LiveVideoAudioConfig from './VideoAudioConfig'
-import { startLiveChannel, stopLiveChannel } from '../../api/transcoder'
+import { startLiveChannel, stopLiveChannel, updateLiveChannel } from '../../api/transcoder'
 
-const DEFAULT_INPUT = { channel_name: '', input_type: 'RTMP', input_url: '' }
+const DEFAULT_INPUT = { channel_name: '', input_type: 'RTMP', input_url: '', loop_input: false }
 const DEFAULT_OUTPUT = {
   output_type: 'HLS', output_destination: 'LOCAL',
   s3_bucket: '', s3_path: '', s3_cloudfront_domain: '',
@@ -23,7 +23,7 @@ const DEFAULT_OUTPUT = {
   hls_list_size: 6, hls_flags: 'delete_segments+append_list', preset: 'veryfast',
 }
 
-function ChannelRunningDialog({ open, channelId, playbackUrl, onClose, onStop }) {
+function ChannelRunningDialog({ open, channelId, playbackUrl, onClose, onStop, updated }) {
   const copy = (text) => navigator.clipboard.writeText(text)
 
   return (
@@ -31,7 +31,7 @@ function ChannelRunningDialog({ open, channelId, playbackUrl, onClose, onStop })
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
         <FiberManualRecordIcon color="error" sx={{ animation: 'pulse 1.5s infinite' }} />
         <Chip label="LIVE" color="error" size="small" sx={{ fontWeight: 700 }} />
-        Channel Running
+        {updated ? 'Channel Updated & Running' : 'Channel Running'}
       </DialogTitle>
       <DialogContent>
         <Stack spacing={2} sx={{ pt: 1 }}>
@@ -77,6 +77,10 @@ export default function LiveTranscoder({ onNavigateToJobs, prefillData }) {
   const [submitting, setSubmitting] = useState(false)
   const [errors, setErrors] = useState({})
   const [snack, setSnack] = useState({ open: false, msg: '', severity: 'info' })
+  // When set, saving UPDATES this existing channel instead of creating a new
+  // one. Cloning leaves it null so a fresh job is created.
+  const [editJobId, setEditJobId] = useState(null)
+  const [editWasRunning, setEditWasRunning] = useState(false)
   const prevPrefill = useRef(null)
 
   useEffect(() => {
@@ -85,8 +89,12 @@ export default function LiveTranscoder({ onNavigateToJobs, prefillData }) {
       setInput(prefillData.input || DEFAULT_INPUT)
       setOutput(prefillData.output || DEFAULT_OUTPUT)
       setVariants(prefillData.variants || [])
+      setEditJobId(prefillData.mode === 'edit' ? prefillData.jobId : null)
+      setEditWasRunning(!!prefillData.wasRunning)
     }
   }, [prefillData])
+
+  const isEditing = !!editJobId
 
   const showSnack = (msg, severity = 'info') => setSnack({ open: true, msg, severity })
 
@@ -118,11 +126,22 @@ export default function LiveTranscoder({ onNavigateToJobs, prefillData }) {
         ...output,
         variants,
       }
-      const result = await startLiveChannel(payload)
-      setChannelRunning({ channelId: result.channel_id, playbackUrl: result.playback_url })
-      showSnack('Live channel started!', 'success')
+      if (isEditing) {
+        // Update the SAME channel in place — the backend stops any running
+        // process, rewrites the existing job row, and restarts that job id.
+        const result = await updateLiveChannel({ ...payload, channel_id: editJobId })
+        setChannelRunning({ channelId: editJobId, playbackUrl: result.playback_url, updated: true })
+        showSnack(
+          editWasRunning ? 'Live channel updated and restarted' : 'Live channel updated and started',
+          'success',
+        )
+      } else {
+        const result = await startLiveChannel(payload)
+        setChannelRunning({ channelId: result.channel_id, playbackUrl: result.playback_url })
+        showSnack('Live channel started!', 'success')
+      }
     } catch (e) {
-      showSnack(`Failed to start: ${e.message}`, 'error')
+      showSnack(`Failed to ${isEditing ? 'update' : 'start'}: ${e.message}`, 'error')
     } finally {
       setSubmitting(false)
     }
@@ -144,13 +163,26 @@ export default function LiveTranscoder({ onNavigateToJobs, prefillData }) {
     setVariants([])
     setErrors({})
     setChannelRunning(null)
+    setEditJobId(null)
+    setEditWasRunning(false)
   }
 
   return (
     <Box>
       <Box sx={{ display: 'flex', alignItems: 'center', mb: 3, gap: 2 }}>
         <LiveTvIcon color="error" />
-        <Typography variant="h5" sx={{ flex: 1 }}>Live Transcoding Channel</Typography>
+        <Typography variant="h5" sx={{ flex: 1 }}>
+          {isEditing ? 'Edit Live Channel' : 'Live Transcoding Channel'}
+        </Typography>
+        {isEditing && (
+          <Chip
+            label={`Editing ${editJobId.slice(0, 8)}`}
+            size="small"
+            color="secondary"
+            variant="outlined"
+            onDelete={handleReset}
+          />
+        )}
         {channelRunning && (
           <Chip
             label="LIVE"
@@ -162,6 +194,15 @@ export default function LiveTranscoder({ onNavigateToJobs, prefillData }) {
       </Box>
 
       <Stack spacing={2.5}>
+        {isEditing && (
+          <Alert severity="info">
+            Editing an existing channel — saving updates this same job
+            {editWasRunning
+              ? ' and restarts it (the running stream stops briefly while settings are applied).'
+              : ' and starts it.'} A new job will not be created.
+          </Alert>
+        )}
+
         {Object.keys(errors).length > 0 && (
           <Alert severity="error">
             <Typography variant="body2" fontWeight={600} mb={0.5}>Please fix:</Typography>
@@ -194,7 +235,11 @@ export default function LiveTranscoder({ onNavigateToJobs, prefillData }) {
               disabled={submitting}
               sx={{ minWidth: 200 }}
             >
-              {submitting ? 'Starting...' : 'Start Live Channel'}
+              {submitting
+                ? (isEditing ? 'Updating...' : 'Starting...')
+                : (isEditing
+                    ? (editWasRunning ? 'Update & Restart Channel' : 'Update & Start Channel')
+                    : 'Start Live Channel')}
             </Button>
           )}
         </Box>
@@ -205,6 +250,7 @@ export default function LiveTranscoder({ onNavigateToJobs, prefillData }) {
           open={!!channelRunning}
           channelId={channelRunning.channelId}
           playbackUrl={channelRunning.playbackUrl}
+          updated={channelRunning.updated}
           onClose={() => { setChannelRunning(null); onNavigateToJobs && onNavigateToJobs() }}
           onStop={handleStop}
         />

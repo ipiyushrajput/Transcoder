@@ -195,13 +195,20 @@ def list_jobs():
         job_list = []
         for j in jobs:
             d = _serialize_job(j)
-            if j.status == "RUNNING":
-                try:
-                    if j.type == "VOD":
-                        s = get_vod_job_status(j.job_id)
-                    else:
+            # LIVE has no known end, so it never carries a completion
+            # percentage — the UI shows "In Progress" instead of a bar.
+            if j.type == "LIVE":
+                d["progress_pct"] = None
+                if j.status == "RUNNING":
+                    try:
                         s = get_live_channel_status(j.job_id)
-                    d["progress_pct"] = s.get("progress_pct", 0)
+                        d["loop_active"] = s.get("loop", False)
+                        d["restart_count"] = s.get("restart_count", 0)
+                    except Exception:
+                        pass
+            elif j.status == "RUNNING":
+                try:
+                    d["progress_pct"] = get_vod_job_status(j.job_id).get("progress_pct", 0)
                 except Exception:
                     d["progress_pct"] = 0
             elif j.status == "COMPLETED":
@@ -339,6 +346,7 @@ def _serialize_job(j: Job) -> dict:
         "hls_flags": j.hls_flags,
         "hls_list_size": j.hls_list_size,
         "preset": j.preset,
+        "loop_input": bool(j.loop_input) if j.loop_input is not None else False,
         "subtitle_url": j.subtitle_url,
         "subtitle_language": j.subtitle_language,
         "esam_enabled": j.esam_enabled,

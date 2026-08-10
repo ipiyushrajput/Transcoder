@@ -7,6 +7,10 @@ from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, Enum, F
 from sqlalchemy.dialects.mysql import LONGTEXT
 from datetime import datetime
 
+# MySQL gets LONGTEXT (ESAM XML payloads exceed TEXT's 64 KB limit); other
+# dialects fall back to plain TEXT so the models stay portable for tests.
+_XML_TEXT = Text().with_variant(LONGTEXT, "mysql")
+
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = os.getenv("DB_PORT", "3306")
 DB_USER = os.getenv("DB_USER", "root")
@@ -52,11 +56,12 @@ class Job(Base):
     hls_flags = Column(String(100))
     hls_list_size = Column(Integer)
     preset = Column(String(50))
+    loop_input = Column(Boolean, default=False)  # restart finite sources on end (LIVE)
     subtitle_url = Column(Text)
     subtitle_language = Column(String(10), default="en")
     esam_enabled = Column(Boolean, default=False)
-    esam_scc_xml = Column(LONGTEXT)
-    esam_mcc_xml = Column(LONGTEXT)
+    esam_scc_xml = Column(_XML_TEXT)
+    esam_mcc_xml = Column(_XML_TEXT)
     playback_url = Column(Text)
     process_pid = Column(Integer)
     error_message = Column(Text)
@@ -134,6 +139,7 @@ def _run_light_migrations(engine):
     migrations = [
         ("job_variants", "av1_preset", "ALTER TABLE job_variants ADD COLUMN av1_preset INT"),
         ("job_variants", "av1_segment_ext", "ALTER TABLE job_variants ADD COLUMN av1_segment_ext VARCHAR(8)"),
+        ("jobs", "loop_input", "ALTER TABLE jobs ADD COLUMN loop_input TINYINT(1) DEFAULT 0"),
     ]
     with engine.connect() as conn:
         for table, column, ddl in migrations:
