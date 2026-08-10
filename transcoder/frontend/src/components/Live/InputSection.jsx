@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import {
   Box, Card, CardContent, Typography, Grid, FormControl, InputLabel,
   Select, MenuItem, TextField, Button, Alert, CircularProgress, Chip,
+  FormControlLabel, Checkbox, Tooltip,
 } from '@mui/material'
 import CheckCircleIcon from '@mui/icons-material/CheckCircle'
 import ErrorIcon from '@mui/icons-material/Error'
@@ -124,6 +125,33 @@ export default function LiveInputSection({ value, onChange }) {
             </Button>
           </Grid>
         </Grid>
+
+        <Box sx={{ mt: 1 }}>
+          <Tooltip title="Applies to sources that end — MP4/MOV files and HLS VOD playlists (those with #EXT-X-ENDLIST). Continuous sources such as RTMP and SRT never end, so looping is ignored for them.">
+            <FormControlLabel
+              control={
+                <Checkbox
+                  size="small"
+                  checked={!!value.loop_input}
+                  onChange={(e) => set('loop_input', e.target.checked)}
+                />
+              }
+              label={
+                <Box>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>Loop input</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    Restart the source from the beginning when it ends, so the live output runs indefinitely
+                  </Typography>
+                </Box>
+              }
+            />
+          </Tooltip>
+          {value.loop_input && ['RTMP', 'SRT'].includes(value.input_type) && (
+            <Alert severity="info" sx={{ mt: 0.5, py: 0.25 }}>
+              {value.input_type} is a continuous source, so it never reaches an end — looping will not be applied.
+            </Alert>
+          )}
+        </Box>
 
         {validation && (
           <Alert

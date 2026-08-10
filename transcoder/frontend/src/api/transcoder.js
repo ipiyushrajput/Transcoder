@@ -35,5 +35,7 @@ export const getVodJobStatus = (jobId) => api.get(`/api/vod/status/${jobId}`).th
 // --- Live ---
 export const validateLiveInput = (url) => api.post('/api/live/validate-input', { url }).then((r) => r.data)
 export const startLiveChannel = (payload) => api.post('/api/live/start', payload).then((r) => r.data)
+// Updates an EXISTING live channel in place (same channel_id) — never creates a duplicate.
+export const updateLiveChannel = (payload) => api.post('/api/live/update', payload).then((r) => r.data)
 export const stopLiveChannel = (channelId) => api.post('/api/live/stop', { channel_id: channelId }).then((r) => r.data)
 export const getLiveChannelStatus = (channelId) => api.get(`/api/live/status/${channelId}`).then((r) => r.data)

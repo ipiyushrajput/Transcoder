@@ -2,6 +2,7 @@ import React, { useState, useCallback } from 'react'
 import {
   Box, AppBar, Toolbar, Typography, Tabs, Tab, Container, Chip,
 } from '@mui/material'
+import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom'
 import MovieIcon from '@mui/icons-material/Movie'
 import LiveTvIcon from '@mui/icons-material/LiveTv'
 import ListAltIcon from '@mui/icons-material/ListAlt'
@@ -9,14 +10,40 @@ import VODTranscoder from './VOD/VODTranscoder'
 import LiveTranscoder from './Live/LiveTranscoder'
 import JobsTable from './shared/JobsTable'
 
+const TAB_PATHS = ['/transcoder/vod', '/transcoder/live', '/transcoder/jobs']
+
+function tabFromPath(pathname) {
+  if (pathname.endsWith('/vod')) return 0
+  if (pathname.endsWith('/live')) return 1
+  return 2
+}
+
 export default function TranscoderPage() {
-  const [tab, setTab] = useState(2)
+  const navigate = useNavigate()
+  const location = useLocation()
+  // Form seed for clone/edit. Cleared on a manual tab switch so navigating by
+  // hand always yields a clean form.
   const [prefill, setPrefill] = useState(null)
 
-  const handleClone = useCallback((jobType, formData) => {
+  const tab = tabFromPath(location.pathname)
+
+  // Jobs -> VOD/Live with the job's config loaded (clone = new job, edit =
+  // update that same job in place).
+  const handleOpenInForm = useCallback((jobType, formData) => {
     setPrefill({ type: jobType, data: formData })
-    setTab(jobType === 'VOD' ? 0 : 1)
-  }, [])
+    navigate(jobType === 'VOD' ? TAB_PATHS[0] : TAB_PATHS[1])
+  }, [navigate])
+
+  const handleTabChange = (_, v) => {
+    setPrefill(null)
+    navigate(TAB_PATHS[v])
+  }
+
+  // location.key changes on every navigation, so keying the routed component
+  // on it remounts that page each time it is navigated to. Every page fetches
+  // its data on mount, so Live/VOD/Jobs always render the currently persisted
+  // state rather than whatever was cached before the user navigated away.
+  const navKey = location.key || location.pathname
 
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: 'background.default' }}>
@@ -36,7 +63,7 @@ export default function TranscoderPage() {
           </Box>
           <Tabs
             value={tab}
-            onChange={(_, v) => setTab(v)}
+            onChange={handleTabChange}
             sx={{
               '& .MuiTab-root': { minWidth: 120, fontWeight: 600, fontSize: 14 },
               '& .MuiTabs-indicator': { bgcolor: 'primary.main', height: 3, borderRadius: '3px 3px 0 0' },
@@ -50,19 +77,33 @@ export default function TranscoderPage() {
       </AppBar>
 
       <Container maxWidth="xl" sx={{ py: 3 }}>
-        {tab === 0 && (
-          <VODTranscoder
-            onNavigateToJobs={() => setTab(2)}
-            prefillData={prefill?.type === 'VOD' ? prefill.data : null}
+        <Routes>
+          <Route
+            path="vod"
+            element={
+              <VODTranscoder
+                key={navKey}
+                onNavigateToJobs={() => navigate(TAB_PATHS[2])}
+                prefillData={prefill?.type === 'VOD' ? prefill.data : null}
+              />
+            }
           />
-        )}
-        {tab === 1 && (
-          <LiveTranscoder
-            onNavigateToJobs={() => setTab(2)}
-            prefillData={prefill?.type === 'LIVE' ? prefill.data : null}
+          <Route
+            path="live"
+            element={
+              <LiveTranscoder
+                key={navKey}
+                onNavigateToJobs={() => navigate(TAB_PATHS[2])}
+                prefillData={prefill?.type === 'LIVE' ? prefill.data : null}
+              />
+            }
           />
-        )}
-        {tab === 2 && <JobsTable onClone={handleClone} />}
+          <Route
+            path="jobs"
+            element={<JobsTable key={navKey} onOpenInForm={handleOpenInForm} />}
+          />
+          <Route path="*" element={<Navigate to={TAB_PATHS[2]} replace />} />
+        </Routes>
       </Container>
     </Box>
   )

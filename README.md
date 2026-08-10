@@ -829,6 +829,111 @@ H.265 outputs include `-tag:v hvc1` for compatibility with Apple HLS players. VB
 
 ---
 
+## Live Transcoder Behaviour
+
+### HLS ABR input resolution
+
+When a Live channel's input is an HLS **master** playlist (one listing several
+`#EXT-X-STREAM-INF` variants), `hls_input.resolve_live_input()` fetches it once,
+picks the best variant, and hands FFmpeg that variant's media playlist URL
+directly. This stops FFmpeg re-fetching and re-evaluating the master and
+guarantees the best available source quality is used.
+
+- **Selection rule**: greatest resolution (pixel area) wins; `BANDWIDTH` breaks
+  ties. Variants advertising no `RESOLUTION` rank below any that do, ordered by
+  bandwidth among themselves.
+- **Relative URIs** are resolved with `urljoin` against the master's **final**
+  URL after redirects, so a redirected master still yields reachable variants.
+- **`#EXT-X-I-FRAME-STREAM-INF` renditions are never selected** — they are
+  trick-play tracks, not playable sources.
+- **Attribute parsing honours quotes**, so `CODECS="avc1.4d401f,mp4a.40.2"` does
+  not truncate the attribute list at its inner comma.
+
+**Edge cases / fallbacks** — resolution never blocks a channel from starting.
+Any of the following logs a warning and falls back to the URL the user supplied:
+an unreachable or non-200 manifest, a response that is not a playlist, a master
+declaring no playable variants, or a malformed `#EXT-X-STREAM-INF` with no URI
+(that entry is skipped; other valid entries still parse). A media (non-master)
+playlist is passed through untouched.
+
+### Loop input
+
+The **Loop input** checkbox restarts a finite source from the beginning when it
+ends, so the live output continues indefinitely. It is persisted on the job
+(`jobs.loop_input`) and applied on create, start, edit and restart.
+
+- **Applies to finite sources**: MP4/MOV files, and HLS playlists that carry
+  `#EXT-X-ENDLIST` (or `#EXT-X-PLAYLIST-TYPE:VOD`).
+- **True live inputs**: the checkbox stays available, but looping is *not*
+  applied to RTMP/SRT — they never reach an end. The UI says so inline and the
+  backend logs that the request was a no-op.
+- **Unknown finiteness** (e.g. the variant playlist could not be read): the
+  user's choice is honoured, since `-stream_loop` is harmless on a source that
+  never ends.
+- **Mechanism**: `-stream_loop -1` (plus `-fflags +genpts` to keep timestamps
+  monotonic across the wrap point). A supervisor in `_monitor_live_channel` is
+  the backstop for demuxers that do not honour `-stream_loop`: if the process
+  exits on its own while looping is active, the source is relaunched.
+- **Runaway guard**: a run shorter than 5 s counts as a failed start rather than
+  a completed pass; after 5 consecutive such failures the channel is marked
+  FAILED instead of spinning in a hot restart loop. A deliberate stop sets
+  `manual_stop` *before* terminating, so stopping never triggers a restart.
+
+> **Note**: the Live builder always passes `-re` (read at native frame rate).
+> Without it a file or VOD playlist is transcoded as fast as the CPU allows, so
+> a 3-second clip emits hours of "live" segments in seconds — and looping makes
+> that unbounded.
+
+### Live job status
+
+Live transcoding has no known end, so it has no meaningful completion
+percentage. `/api/jobs` returns `progress_pct: null` for every LIVE job and the
+UI renders **In Progress** (with uptime, and a LOOP chip when looping is active)
+instead of a progress bar. PENDING, STOPPED, FAILED and COMPLETED render as
+normal; a finished live channel shows "On air for" rather than a transcode
+duration. VOD jobs keep their percentage progress bar.
+
+### Editing a Live channel
+
+`POST /api/live/update` updates an **existing** channel in place and never
+creates a duplicate:
+
+1. Look up the job by `channel_id` (404 if unknown; 400 if it is a VOD job).
+2. If it is running, stop that process first so new settings apply cleanly.
+3. Overwrite the job row and **replace** its variant ladder, keeping the same
+   `job_id`.
+4. Restart (was running) or start (was stopped) that same `channel_id`.
+
+`auto_start: false` saves the configuration without launching. The Jobs table's
+Edit action does **not** stop the channel just to view its config — the running
+stream is only interrupted when the user actually saves.
+
+### Page data freshness
+
+`TranscoderPage` renders the VOD/Live/Jobs tabs as real routes
+(`/transcoder/vod|live|jobs`) and keys each routed component on `location.key`,
+so navigating to a tab remounts it and it refetches. This covers client-side
+navigation and direct page loads alike, so returning to a page after an edit
+always shows the persisted configuration and current job state. A manual tab
+switch also clears any pending clone/edit seed, so navigating by hand yields a
+clean form.
+
+### Tests
+
+Backend tests live in `transcoder/backend/tests/` and run offline (no FFmpeg, no
+MySQL — network access is injected, and the route tests use in-memory sqlite):
+
+```bash
+cd transcoder/backend && pytest
+```
+
+Coverage: master-playlist parsing and variant selection, relative/redirected URI
+resolution, malformed-manifest fallbacks, finiteness detection, the loop
+decision matrix, and in-place Live edit semantics (same `job_id`, no duplicates,
+ladder replacement, running vs stopped paths).
+
+---
+
 ## Key Design Decisions
 
 **Single FFmpeg process for multi-bitrate encode**: Using `filter_complex` with `split`/`asplit` decodes the input once and encodes all renditions in a single pass. This minimises disk I/O and is more efficient than running a separate FFmpeg per rendition, at the cost of higher peak CPU usage.

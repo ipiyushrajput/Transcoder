@@ -1,0 +1,323 @@
+"""HLS input handling for the Live transcoder.
+
+Two responsibilities:
+
+1. ABR master-playlist resolution
+   When a live input points at an HLS *master* playlist (one listing several
+   #EXT-X-STREAM-INF variants), feeding that master straight to FFmpeg makes it
+   re-fetch and re-evaluate the master repeatedly and lets it pick whichever
+   variant it likes — often not the best one. Instead we fetch the master once,
+   pick the highest-quality variant, and hand FFmpeg that variant's media
+   playlist URL directly.
+
+   Selection rule: greatest resolution (pixel area) wins; BANDWIDTH breaks ties.
+   Variants advertising no RESOLUTION rank below any that do, ordered by
+   bandwidth. I-frame-only renditions (#EXT-X-I-FRAME-STREAM-INF) are never
+   selectable — they are trick-play tracks, not playable sources.
+
+2. Finiteness detection
+   "Loop input" only makes sense for a source that ends. A media playlist
+   carrying #EXT-X-ENDLIST (or #EXT-X-PLAYLIST-TYPE:VOD) is finite; a rolling
+   live window is not. Plain files are finite; RTMP/SRT never are.
+
+Every network touch is funnelled through an injectable `fetch` callable so the
+parsing/selection logic is unit-testable without a server.
+"""
+import logging
+import re
+from typing import Callable, List, Optional, Tuple
+from urllib.parse import urljoin
+
+try:
+    import requests
+except ImportError:  # pragma: no cover - requests is in requirements.txt
+    requests = None
+
+DEFAULT_TIMEOUT = 10
+
+# Matches ATTR=value pairs, honouring quoted values that may contain commas
+# (e.g. CODECS="avc1.4d401f,mp4a.40.2"). Quoted alternative comes first so a
+# quoted value is never truncated at an inner comma.
+_ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
+_RESOLUTION_RE = re.compile(r'^(\d+)\s*[xX]\s*(\d+)$')
+
+# Input types that are always continuous — looping never applies to them.
+_ALWAYS_LIVE_TYPES = {"RTMP", "SRT"}
+
+
+class HlsInputError(Exception):
+    """Raised when an HLS input cannot be understood or reached."""
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+def _parse_attributes(attr_text: str) -> dict:
+    """Parse an EXT-X tag's attribute list into a dict (quotes stripped)."""
+    attrs = {}
+    for match in _ATTR_RE.finditer(attr_text or ""):
+        key = match.group(1).strip()
+        val = (match.group(2) or "").strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            val = val[1:-1]
+        if key:
+            attrs[key] = val
+    return attrs
+
+
+def _parse_resolution(value: str) -> Tuple[Optional[int], Optional[int]]:
+    m = _RESOLUTION_RE.match((value or "").strip())
+    if not m:
+        return None, None
+    try:
+        return int(m.group(1)), int(m.group(2))
+    except ValueError:
+        return None, None
+
+
+def _to_int(value: str) -> Optional[int]:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def is_master_playlist(text: str) -> bool:
+    """True when the playlist lists variant streams rather than media segments."""
+    return "#EXT-X-STREAM-INF" in (text or "")
+
+
+def is_media_playlist(text: str) -> bool:
+    return "#EXTINF" in (text or "")
+
+
+def playlist_is_finite(text: str) -> bool:
+    """True when a *media* playlist has ended (VOD), i.e. it will not grow."""
+    t = text or ""
+    if "#EXT-X-ENDLIST" in t:
+        return True
+    for line in t.splitlines():
+        line = line.strip().upper()
+        if line.startswith("#EXT-X-PLAYLIST-TYPE:") and line.split(":", 1)[1].strip() == "VOD":
+            return True
+    return False
+
+
+def parse_master_playlist(text: str, base_url: str = "") -> List[dict]:
+    """Parse a master playlist into a list of playable variant dicts.
+
+    Each variant: {url, bandwidth, average_bandwidth, width, height, codecs,
+    frame_rate, resolution}. Relative URIs are resolved against `base_url`.
+    I-frame-only renditions are skipped. Malformed entries are skipped rather
+    than aborting the whole parse — a partially-valid master still yields the
+    variants it does declare.
+    """
+    variants: List[dict] = []
+    if not text:
+        return variants
+
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            i += 1
+            continue
+
+        attrs = _parse_attributes(line.split(":", 1)[1] if ":" in line else "")
+
+        # The URI is the next non-blank, non-comment line.
+        uri = None
+        j = i + 1
+        while j < len(lines):
+            candidate = lines[j].strip()
+            if candidate and not candidate.startswith("#"):
+                uri = candidate
+                break
+            # Another tag before a URI => this STREAM-INF is malformed; stop.
+            if candidate.startswith("#EXT-X-STREAM-INF"):
+                break
+            j += 1
+
+        if not uri:
+            logging.warning("HLS master: #EXT-X-STREAM-INF without a URI, skipping")
+            i += 1
+            continue
+
+        width, height = _parse_resolution(attrs.get("RESOLUTION", ""))
+        variants.append({
+            "url": urljoin(base_url, uri) if base_url else uri,
+            "uri": uri,
+            "bandwidth": _to_int(attrs.get("BANDWIDTH")),
+            "average_bandwidth": _to_int(attrs.get("AVERAGE-BANDWIDTH")),
+            "width": width,
+            "height": height,
+            "resolution": f"{width}x{height}" if width and height else None,
+            "codecs": attrs.get("CODECS"),
+            "frame_rate": attrs.get("FRAME-RATE"),
+        })
+        i = j + 1
+
+    return variants
+
+
+def _variant_rank(v: dict) -> tuple:
+    """Sort key: resolution area first, then bandwidth. Variants without a
+    RESOLUTION rank below every variant that has one."""
+    width, height = v.get("width"), v.get("height")
+    area = (width or 0) * (height or 0)
+    has_res = 1 if area > 0 else 0
+    bandwidth = v.get("bandwidth") or v.get("average_bandwidth") or 0
+    return (has_res, area, bandwidth)
+
+
+def select_best_variant(variants: List[dict]) -> Optional[dict]:
+    """Highest-quality playable variant, or None when there is nothing usable."""
+    playable = [v for v in (variants or []) if v.get("url")]
+    if not playable:
+        return None
+    return max(playable, key=_variant_rank)
+
+
+# ---------------------------------------------------------------------------
+# Fetching
+# ---------------------------------------------------------------------------
+def _default_fetch(url: str, timeout: int = DEFAULT_TIMEOUT) -> Tuple[str, str]:
+    """Fetch a playlist. Returns (text, final_url_after_redirects)."""
+    if requests is None:
+        raise HlsInputError("The 'requests' library is unavailable; cannot read HLS playlists")
+    try:
+        resp = requests.get(url, timeout=timeout, headers={"User-Agent": "Transcoder/1.0"})
+        resp.raise_for_status()
+    except Exception as e:
+        raise HlsInputError(f"Could not fetch HLS playlist: {e}") from e
+    return resp.text, (resp.url or url)
+
+
+def looks_like_hls(url: str, input_type: str = "") -> bool:
+    if (input_type or "").upper() == "HLS":
+        return True
+    base = (url or "").split("?", 1)[0].split("#", 1)[0]
+    return base.lower().endswith(".m3u8")
+
+
+# ---------------------------------------------------------------------------
+# Public resolution API
+# ---------------------------------------------------------------------------
+def resolve_live_input(url: str,
+                       input_type: str = "HLS",
+                       timeout: int = DEFAULT_TIMEOUT,
+                       fetch: Optional[Callable[..., Tuple[str, str]]] = None,
+                       probe_finite: bool = True) -> dict:
+    """Resolve a live input URL to the URL FFmpeg should actually read.
+
+    For an HLS master playlist this returns the highest-quality variant's media
+    playlist URL. For anything else the original URL is returned unchanged.
+
+    Never raises: any failure degrades to the original URL with a warning, so a
+    transient manifest hiccup cannot block a channel from starting. `error` is
+    set when resolution was attempted and failed, for callers (like the
+    validate endpoint) that want to surface it.
+
+    Returns dict:
+      url                resolved URL to hand FFmpeg
+      original_url       what the user supplied
+      is_master          whether the input was an ABR master playlist
+      selected_variant   the chosen variant dict (None when not a master)
+      variants           all parsed variants (empty when not a master)
+      finite             True/False/None (None = unknown)
+      warnings           list[str] of non-fatal notes
+      error              str or None
+    """
+    original = (url or "").strip()
+    result = {
+        "url": original,
+        "original_url": original,
+        "is_master": False,
+        "selected_variant": None,
+        "variants": [],
+        "finite": None,
+        "warnings": [],
+        "error": None,
+    }
+    if not original:
+        result["error"] = "Input URL is empty"
+        return result
+
+    itype = (input_type or "").upper()
+    if itype in _ALWAYS_LIVE_TYPES:
+        result["finite"] = False
+        return result
+
+    if not looks_like_hls(original, itype):
+        # Plain file/HTTP progressive input: finite by nature.
+        result["finite"] = True
+        return result
+
+    fetcher = fetch or _default_fetch
+    try:
+        text, final_url = fetcher(original)
+    except HlsInputError as e:
+        result["error"] = str(e)
+        result["warnings"].append(f"{e}. Using the original URL as-is.")
+        return result
+    except Exception as e:  # pragma: no cover - defensive
+        result["error"] = f"Could not read HLS playlist: {e}"
+        result["warnings"].append(f"{result['error']} Using the original URL as-is.")
+        return result
+
+    if not is_master_playlist(text):
+        if is_media_playlist(text):
+            result["finite"] = playlist_is_finite(text)
+        else:
+            result["warnings"].append(
+                "The URL did not return a recognisable HLS playlist; using it as-is.")
+        return result
+
+    result["is_master"] = True
+    variants = parse_master_playlist(text, final_url)
+    result["variants"] = variants
+
+    best = select_best_variant(variants)
+    if not best:
+        result["error"] = (
+            "The HLS master playlist declares no playable variant streams "
+            "(it may contain only I-frame renditions or be malformed).")
+        result["warnings"].append(f"{result['error']} Using the master URL as-is.")
+        return result
+
+    result["selected_variant"] = best
+    result["url"] = best["url"]
+
+    if len(variants) > 1:
+        result["warnings"].append(
+            f"Selected the highest-quality of {len(variants)} ABR variants: "
+            f"{best.get('resolution') or 'unknown resolution'}"
+            + (f" @ {best['bandwidth']} bps" if best.get("bandwidth") else ""))
+
+    if probe_finite:
+        try:
+            variant_text, _ = fetcher(best["url"])
+            result["finite"] = playlist_is_finite(variant_text)
+        except Exception as e:
+            result["warnings"].append(
+                f"Could not read the selected variant playlist to determine whether "
+                f"the source is finite: {e}")
+
+    return result
+
+
+def should_loop(loop_enabled: bool, input_type: str = "", finite: Optional[bool] = None) -> bool:
+    """Whether looping should actually be applied.
+
+    Looping is only meaningful for a source that ends. True live transports
+    (RTMP/SRT) never loop even when the box is ticked — the option stays
+    available in the UI but is a no-op for them. When finiteness is unknown
+    (None) we honour the user's choice: FFmpeg's -stream_loop is harmless on a
+    source that never ends.
+    """
+    if not loop_enabled:
+        return False
+    if (input_type or "").upper() in _ALWAYS_LIVE_TYPES:
+        return False
+    return finite is not False
