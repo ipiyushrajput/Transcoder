@@ -74,7 +74,12 @@ def main(argv=None) -> int:
     engine = create_engine(s.database_url())
     try:
         if action == "upgrade":
-            upgrade(engine)
+            try:
+                upgrade(engine)
+            except Exception as e:  # one line for the operator, not a traceback
+                detail = getattr(e, "orig", None) or e
+                print(f"error: migrations failed: {type(e).__name__}: {detail}", file=sys.stderr)
+                return 1
             return 0
         if action == "status":
             st = schema_status(engine)

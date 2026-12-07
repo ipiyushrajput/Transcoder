@@ -29,7 +29,7 @@ from subtitle_processor import (
     segment_vtt_for_hls,
 )
 import time_utils
-from av1_utils import is_av1, variants_use_av1, av1_video_args, av1_codecs_string
+from av1_utils import is_av1, av1_video_args, av1_codecs_string
 
 # In-memory job registry
 _vod_jobs = {}

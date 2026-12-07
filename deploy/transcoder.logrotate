@@ -1,0 +1,18 @@
+# Per-channel FFmpeg logs. A live channel writes to one file for as long as it runs, so the
+# file is rotated by size as well as daily. copytruncate: FFmpeg keeps its file handle open.
+# dateext keeps logrotate's names (name.log-YYYYMMDD.gz) apart from the backend's own
+# per-run copies (name.log.1 .. .3). The backend also deletes logs older than
+# LOG_RETENTION_DAYS at startup.
+/var/lib/transcoder/logs/*.log {
+    daily
+    maxsize 100M
+    rotate 14
+    dateext
+    dateformat -%Y%m%d-%s
+    compress
+    delaycompress
+    copytruncate
+    missingok
+    notifempty
+    su transcoder transcoder
+}

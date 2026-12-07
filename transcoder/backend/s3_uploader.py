@@ -4,7 +4,6 @@ import time
 import logging
 import threading
 import boto3
-from botocore.exceptions import ClientError
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 

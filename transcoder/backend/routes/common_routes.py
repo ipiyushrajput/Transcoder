@@ -1,7 +1,7 @@
 from flask import Blueprint, request, jsonify
 import logging
 from database import get_db, close_db, Job, JobVariant, JobClip
-from input_validator import validate_input_url, run_ffprobe, parse_probe_info
+from input_validator import validate_input_url, parse_probe_info
 from vod_transcoder import list_active_vod_jobs, get_vod_job_status, get_vod_job_logs
 from live_transcoder import list_active_live_channels, get_live_channel_status, get_live_channel_logs
 from av1_utils import available_av1_encoders, default_av1_encoder, AV1_ENCODERS, is_av1

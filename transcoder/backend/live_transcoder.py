@@ -7,7 +7,7 @@ import tempfile
 import subprocess
 import threading
 from datetime import datetime
-from typing import List, Optional
+from typing import List
 from concurrent.futures import ThreadPoolExecutor
 
 from s3_uploader import (build_s3_client, start_live_upload_watcher, effective_s3_location,

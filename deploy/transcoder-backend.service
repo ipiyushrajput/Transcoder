@@ -1,0 +1,46 @@
+[Unit]
+Description=Inhouse Transcoder — backend (gunicorn + FFmpeg)
+Documentation=https://github.com/ipiyushrajput/Transcoder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=transcoder
+Group=transcoder
+WorkingDirectory=/opt/transcoder/backend
+
+# Every setting and credential comes from this file (root-owned, mode 600).
+EnvironmentFile=/opt/transcoder/backend/.env
+
+# One gunicorn worker with threads (gunicorn.conf.py explains why), on 127.0.0.1:8020.
+ExecStart=/opt/transcoder/backend/.venv/bin/gunicorn -c gunicorn.conf.py wsgi:app
+
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=45
+# Stop FFmpeg with the service: every process in the unit's cgroup gets the signal, so no
+# encoder outlives a stop or restart. On start, the backend resumes the live channels that
+# were running (TRANSCODER_RESUME_LIVE) and marks interrupted VOD jobs as failed.
+KillMode=control-group
+
+# FFmpeg is memory- and CPU-hungry by design; these keep a runaway job from taking the host.
+MemoryHigh=80%
+MemoryMax=90%
+TasksMax=8192
+LimitNOFILE=65535
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+# The one tree the service writes: work files, LOCAL outputs, logs, sqlite (if used).
+ReadWritePaths=/var/lib/transcoder
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=transcoder-backend
+
+[Install]
+WantedBy=multi-user.target

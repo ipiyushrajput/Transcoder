@@ -3,9 +3,6 @@ import json
 import logging
 import requests
 import os
-import ssl
-import urllib.request
-import urllib.parse
 
 
 def validate_input_url(url: str) -> dict:

@@ -3,7 +3,6 @@ health and metrics."""
 import dataclasses
 import os
 import sys
-from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, inspect, text
