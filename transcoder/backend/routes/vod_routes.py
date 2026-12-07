@@ -6,7 +6,7 @@ from database import get_db, close_db, Job, JobVariant, JobClip
 from input_validator import validate_input_url, parse_probe_info
 from vod_transcoder import start_vod_job, stop_vod_job, get_vod_job_status, list_active_vod_jobs
 from config import get_settings
-from safety import check_job_urls, confine_output_path, ensure_free_space, UnsafeRequest
+from safety import check_job_urls, check_s3_destination, confine_output_path, ensure_free_space, UnsafeRequest
 from av1_utils import validate_av1_variants
 
 vod_bp = Blueprint("vod", __name__, url_prefix="/api/vod")
@@ -155,6 +155,9 @@ def start_job():
     url_error = check_job_urls(data)
     if url_error:
         return jsonify({"error": url_error}), 400
+    s3_error = check_s3_destination(data)
+    if s3_error:
+        return jsonify({"error": s3_error}), 400
 
     if (data.get("output_destination") or "LOCAL").upper() == "LOCAL":
         try:

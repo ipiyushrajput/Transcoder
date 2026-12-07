@@ -308,3 +308,14 @@ def test_metrics_exposes_prometheus_text(client):
     assert "transcoder_up{env=\"local\"} 1" in text_body
     assert "transcoder_database_up{env=\"local\"} 1" in text_body
     assert "# TYPE transcoder_live_channels_running gauge" in text_body
+
+
+def test_s3_destination_needs_a_bucket_from_job_or_environment(tmp_path):
+    from safety import check_s3_destination
+    none = make_settings(tmp_path, s3_bucket="")
+    env_default = make_settings(tmp_path, s3_bucket="tvplus-transcoder-dev")
+    job = {"output_destination": "S3", "output_type": "HLS"}
+    assert "S3 bucket is required" in check_s3_destination(job, none)
+    assert check_s3_destination(job, env_default) is None
+    assert check_s3_destination({**job, "s3_bucket": "own"}, none) is None
+    assert check_s3_destination({"output_destination": "LOCAL"}, none) is None

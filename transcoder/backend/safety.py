@@ -138,6 +138,18 @@ def check_job_urls(data: dict, settings=None) -> Optional[str]:
     return None
 
 
+def check_s3_destination(data: dict, settings=None) -> Optional[str]:
+    """An S3 destination needs a bucket: the job's own, or the environment's S3_BUCKET."""
+    s = settings or get_settings()
+    if (data.get("output_destination") or "").upper() != "S3":
+        return None
+    if (data.get("output_type") or "HLS").upper() == "RTMP":
+        return None
+    if (data.get("s3_bucket") or "").strip() or s.s3_bucket:
+        return None
+    return "S3 bucket is required: none was given and this environment has no default S3_BUCKET."
+
+
 def disk_free_bytes(path) -> int:
     import shutil
     p = Path(path)
@@ -158,4 +170,5 @@ def ensure_free_space(settings=None) -> Optional[str]:
 
 
 __all__ = ["UnsafeRequest", "confine_output_path", "check_input_url", "check_job_urls",
+           "check_s3_destination",
            "ensure_free_space", "disk_free_bytes"]

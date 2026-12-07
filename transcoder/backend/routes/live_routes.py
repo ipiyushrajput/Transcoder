@@ -7,7 +7,7 @@ from input_validator import validate_input_url, parse_probe_info
 from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
                              list_active_live_channels)
 from config import get_settings
-from safety import check_job_urls, confine_output_path, ensure_free_space, UnsafeRequest
+from safety import check_job_urls, check_s3_destination, confine_output_path, ensure_free_space, UnsafeRequest
 from av1_utils import validate_av1_variants
 
 live_bp = Blueprint("live", __name__, url_prefix="/api/live")
@@ -161,6 +161,9 @@ def _validate_channel_request(data: dict):
     url_error = check_job_urls(data)
     if url_error:
         return url_error, 400
+    s3_error = check_s3_destination(data)
+    if s3_error:
+        return s3_error, 400
     if ((data.get("output_type") or "HLS").upper() == "HLS"
             and (data.get("output_destination") or "LOCAL").upper() == "LOCAL"):
         try:
