@@ -95,21 +95,54 @@ class PeriodicUploader:
             self._stop_event.wait(timeout=self.interval)
 
 
-def build_s3_client(access_key: str = None, secret_key: str = None, region: str = "us-east-1"):
-    if access_key and secret_key:
-        return boto3.client(
-            "s3",
-            aws_access_key_id=access_key,
-            aws_secret_access_key=secret_key,
-            region_name=region,
-        )
-    return boto3.client("s3", region_name=region)
+def build_s3_client():
+    """S3 client from the instance's IAM role (or the developer's own AWS profile).
+
+    No access key is ever accepted here or read from a job: on EC2 the instance profile
+    supplies short-lived credentials through IMDSv2. Region and an optional endpoint
+    (e.g. LocalStack) come from backend/.env."""
+    from config import get_settings
+    s = get_settings()
+    kwargs = {}
+    if s.s3_region:
+        kwargs["region_name"] = s.s3_region
+    if s.s3_endpoint_url:
+        kwargs["endpoint_url"] = s.s3_endpoint_url
+    return boto3.client("s3", **kwargs)
+
+
+def effective_s3_location(job_config: dict, default_name: str = ""):
+    """(bucket, key_prefix) a job writes to.
+
+    The bucket defaults to S3_BUCKET; the job's own s3_path (or its name) sits under the
+    environment's S3_PREFIX, so dev/stg/prd never collide in a shared bucket."""
+    from config import get_settings
+    s = get_settings()
+    bucket = (job_config.get("s3_bucket") or s.s3_bucket or "").strip()
+    path = (job_config.get("s3_path") or default_name or "").strip().strip("/")
+    prefix = "/".join(part for part in (s.s3_prefix, path) if part)
+    return bucket, prefix
+
+
+def s3_playback_url(job_config: dict, master_filename: str, default_name: str = "") -> str:
+    """Player URL of the master playlist: through CloudFront when one is configured
+    (job value, else CLOUDFRONT_DOMAIN), otherwise the S3 regional endpoint."""
+    from config import get_settings
+    s = get_settings()
+    bucket, prefix = effective_s3_location(job_config, default_name)
+    key = f"{prefix}/{master_filename}.m3u8" if prefix else f"{master_filename}.m3u8"
+    cf = (job_config.get("s3_cloudfront_domain") or s.cloudfront_domain or "").strip().rstrip("/")
+    if cf:
+        base = cf if cf.startswith(("http://", "https://")) else f"https://{cf}"
+        return f"{base}/{key}"
+    region = s.s3_region or "us-east-1"
+    return f"https://{bucket}.s3.{region}.amazonaws.com/{key}"
 
 
 def upload_directory_to_s3(local_dir: str, bucket: str, s3_prefix: str, s3_client=None) -> int:
     """Bulk upload entire directory to S3. Returns count of uploaded files."""
     if s3_client is None:
-        s3_client = boto3.client("s3")
+        s3_client = build_s3_client()
 
     count = 0
     for root, dirs, files in os.walk(local_dir):
@@ -132,7 +165,7 @@ def upload_directory_to_s3(local_dir: str, bucket: str, s3_prefix: str, s3_clien
 def start_live_upload_watcher(local_dir: str, bucket: str, s3_prefix: str, s3_client=None):
     """Start watchdog observer + periodic uploader for live streaming."""
     if s3_client is None:
-        s3_client = boto3.client("s3")
+        s3_client = build_s3_client()
 
     handler = S3UploadHandler(s3_client, bucket, s3_prefix, local_dir)
     observer = Observer()

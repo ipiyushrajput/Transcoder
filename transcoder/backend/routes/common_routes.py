@@ -338,7 +338,9 @@ def _serialize_job(j: Job) -> dict:
         "local_path": j.local_path,
         "mediapackage_url": j.mediapackage_url,
         "mediapackage_user": j.mediapackage_user,
-        "mediapackage_password": j.mediapackage_password,
+        # Write-only: the stored password never leaves the server. The UI learns only
+        # whether one is set, and an edit that leaves it blank keeps the stored value.
+        "mediapackage_password_set": bool(j.mediapackage_password),
         "rtmp_output_url": j.rtmp_output_url,
         "master_filename": j.master_filename,
         "segment_length": j.segment_length,

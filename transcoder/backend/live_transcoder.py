@@ -10,7 +10,9 @@ from datetime import datetime
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
-from s3_uploader import build_s3_client, start_live_upload_watcher
+from s3_uploader import (build_s3_client, start_live_upload_watcher, effective_s3_location,
+                         s3_playback_url)
+from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
 from hls_input import resolve_live_input, should_loop
 
@@ -242,7 +244,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     """
     channel_id = channel_config.get("channel_id") or str(uuid.uuid4())
     name = channel_config.get("name", channel_id)
-    ffmpeg_path = "ffmpeg"
+    ffmpeg_path = get_settings().ffmpeg_path
 
     logging.info(f"[LIVE:{name}] Starting channel {channel_id}")
 
@@ -325,8 +327,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     observer = handler = periodic = None
     s3_client = None
     if dest == "S3" and output_type == "HLS":
-        bucket = channel_config.get("s3_bucket", "")
-        s3_prefix = channel_config.get("s3_path", name).strip("/")
+        bucket, s3_prefix = effective_s3_location(channel_config, name)
         try:
             s3_client = build_s3_client()
             observer, handler, periodic = start_live_upload_watcher(output_dir, bucket, s3_prefix, s3_client)
@@ -386,12 +387,7 @@ def _build_live_playback_url(config: dict) -> str:
     dest = config.get("output_destination", "LOCAL").upper()
     master = config.get("master_filename", "live")
     if dest == "S3":
-        cf = config.get("s3_cloudfront_domain", "").rstrip("/")
-        s3_path = config.get("s3_path", "").strip("/")
-        if cf:
-            return f"{cf}/{s3_path}/{master}.m3u8"
-        bucket = config.get("s3_bucket", "")
-        return f"https://{bucket}.s3.amazonaws.com/{s3_path}/{master}.m3u8"
+        return s3_playback_url(config, master, config.get("name", ""))
     elif dest == "MEDIAPACKAGE":
         return config.get("mediapackage_url", "")
     else:

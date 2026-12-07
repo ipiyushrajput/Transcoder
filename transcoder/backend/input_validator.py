@@ -83,8 +83,10 @@ def validate_input_url(url: str) -> dict:
 def run_ffprobe(url: str) -> dict:
     """Run ffprobe and return stream info as dict."""
     try:
+        from config import get_settings
+        ffprobe = get_settings().ffprobe_path
         cmd = [
-            "ffprobe",
+            ffprobe,
             "-v", "quiet",
             "-print_format", "json",
             "-show_streams",
@@ -95,7 +97,7 @@ def run_ffprobe(url: str) -> dict:
 
         # For RTMP/SRT live streams, limit analysis time
         if url.startswith(("rtmp://", "srt://")):
-            cmd = ["ffprobe", "-v", "quiet", "-print_format", "json",
+            cmd = [ffprobe, "-v", "quiet", "-print_format", "json",
                    "-show_streams", "-show_format", "-t", "5",
                    "-analyzeduration", "5000000", "-probesize", "5000000"]
 

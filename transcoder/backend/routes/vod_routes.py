@@ -4,7 +4,8 @@ from datetime import datetime
 from flask import Blueprint, request, jsonify
 from database import get_db, close_db, Job, JobVariant, JobClip
 from input_validator import validate_input_url, parse_probe_info
-from vod_transcoder import start_vod_job, stop_vod_job, get_vod_job_status
+from vod_transcoder import start_vod_job, stop_vod_job, get_vod_job_status, list_active_vod_jobs
+from config import get_settings
 from av1_utils import validate_av1_variants
 
 vod_bp = Blueprint("vod", __name__, url_prefix="/api/vod")
@@ -149,6 +150,12 @@ def start_job():
     av1_error = validate_av1_variants(variants)
     if av1_error:
         return jsonify({"error": av1_error}), 400
+
+    cap = get_settings().max_vod_jobs
+    running = [j for j in list_active_vod_jobs() if j.get("status") == "RUNNING"]
+    if len(running) >= cap:
+        return jsonify({"error": f"The maximum of {cap} VOD jobs is already running. "
+                                 f"Wait for one to finish or stop one."}), 429
 
     job_id = str(uuid.uuid4())
 

@@ -244,3 +244,42 @@ def test_repeated_edits_never_accumulate_jobs(app_client):
     jobs = _jobs(app_client)
     assert len(jobs) == 1
     assert jobs[0].segment_length == 5
+
+
+# ------------------------------------------------- write-only MediaPackage password ---
+def test_api_never_returns_mediapackage_password(app_client, monkeypatch):
+    cid = _start_channel(app_client, output_destination="MEDIAPACKAGE",
+                         mediapackage_url="https://mp.example.com/in/v2/x/channel",
+                         mediapackage_user="user", mediapackage_password="hunter2")
+    import routes.common_routes as cr
+    monkeypatch.setattr(cr, "get_db", lambda: app_client.Session())
+    app = Flask(__name__)
+    app.register_blueprint(cr.common_bp)
+    body = app.test_client().get(f"/api/jobs/{cid}").get_json()
+    assert "mediapackage_password" not in body
+    assert body["mediapackage_password_set"] is True
+    assert "hunter2" not in str(body)
+    listing = app.test_client().get("/api/jobs").get_json()
+    assert "hunter2" not in str(listing)
+
+
+def test_edit_with_blank_password_keeps_the_stored_one(app_client):
+    cid = _start_channel(app_client, output_destination="MEDIAPACKAGE",
+                         mediapackage_url="https://mp.example.com/x", mediapackage_user="u",
+                         mediapackage_password="hunter2")
+    r = app_client.post("/api/live/update", json={
+        **BASE_PAYLOAD, "channel_id": cid, "output_destination": "MEDIAPACKAGE",
+        "mediapackage_url": "https://mp.example.com/x", "mediapackage_user": "u",
+        "mediapackage_password": ""})
+    assert r.status_code == 200
+    assert _jobs(app_client)[0].mediapackage_password == "hunter2"
+    # and the restarted process got it too
+    assert app_client.started[-1]["mediapackage_password"] == "hunter2"
+
+
+def test_live_start_refused_when_channel_cap_reached(app_client, monkeypatch):
+    import routes.live_routes as lr
+    monkeypatch.setattr(lr, "list_active_live_channels", lambda: [{}] * 10)
+    resp = app_client.post("/api/live/start", json=BASE_PAYLOAD)
+    assert resp.status_code == 429
+    assert _jobs(app_client) == []

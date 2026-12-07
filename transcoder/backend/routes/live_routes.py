@@ -4,7 +4,9 @@ from datetime import datetime
 from flask import Blueprint, request, jsonify
 from database import get_db, close_db, Job, JobVariant
 from input_validator import validate_input_url, parse_probe_info
-from live_transcoder import start_live_channel, stop_live_channel, get_live_channel_status
+from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
+                             list_active_live_channels)
+from config import get_settings
 from av1_utils import validate_av1_variants
 
 live_bp = Blueprint("live", __name__, url_prefix="/api/live")
@@ -162,6 +164,11 @@ def start_channel():
     if err:
         return jsonify({"error": err}), code
 
+    cap = get_settings().max_live_channels
+    if len(list_active_live_channels()) >= cap:
+        return jsonify({"error": f"The maximum of {cap} live channels is already running. "
+                                 f"Stop one first."}), 429
+
     channel_id = str(uuid.uuid4())
     channel_config = _build_channel_config(data, channel_id)
 
@@ -296,6 +303,9 @@ def update_channel():
                     f"Live update: stop for {channel_id} reported: {stop_result.get('error')}")
 
         channel_config = _build_channel_config(data, channel_id)
+        # The password is write-only in the UI: blank on an edit means "keep the stored one".
+        if not channel_config.get("mediapackage_password") and job.mediapackage_password:
+            channel_config["mediapackage_password"] = job.mediapackage_password
 
         # 2) Start again under the SAME channel_id when appropriate.
         result = {"success": True}

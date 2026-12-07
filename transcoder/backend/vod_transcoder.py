@@ -19,7 +19,9 @@ from esam_processor import (
     parse_variant_segments,
     remap_esam_events_for_merged_clips,
 )
-from s3_uploader import build_s3_client, start_live_upload_watcher, upload_directory_to_s3
+from s3_uploader import (build_s3_client, start_live_upload_watcher, upload_directory_to_s3,
+                         effective_s3_location, s3_playback_url)
+from config import get_settings
 from subtitle_processor import (
     convert_subtitle_to_vtt,
     parse_vtt_cues,
@@ -62,7 +64,7 @@ def _clog(log_path: str, level: str, msg: str):
 def _get_video_info(input_url: str) -> dict:
     """Return {'duration': float, 'fps': Fraction} using a single ffprobe call."""
     cmd = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        get_settings().ffprobe_path, "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=avg_frame_rate", "-show_entries", "format=duration",
         "-of", "json", input_url,
     ]
@@ -571,7 +573,7 @@ def _run_vod_pipeline(job_id: str, db_update_callback=None):
     output_dir = pinfo["output_dir"]
     log_path = pinfo["log_path"]
     tmp_dir = pinfo["tmp_dir"]
-    ffmpeg_path = "ffmpeg"
+    ffmpeg_path = get_settings().ffmpeg_path
 
     observer = handler = periodic = s3_client = None
     status = "FAILED"
@@ -611,8 +613,7 @@ def _run_vod_pipeline(job_id: str, db_update_callback=None):
             try:
                 s3_client = build_s3_client()
                 observer, handler, periodic = start_live_upload_watcher(
-                    output_dir, job_config.get("s3_bucket", ""),
-                    job_config.get("s3_path", name).strip("/"), s3_client)
+                    output_dir, *effective_s3_location(job_config, name), s3_client)
             except Exception as e:
                 _clog(log_path, "ERROR", f"[VOD:{name}] S3 watcher failed: {e}")
 
@@ -637,8 +638,8 @@ def _run_vod_pipeline(job_id: str, db_update_callback=None):
         if dest == "S3" and status == "COMPLETED":
             try:
                 client = s3_client or build_s3_client()
-                cnt = upload_directory_to_s3(output_dir, job_config.get("s3_bucket", ""),
-                                             job_config.get("s3_path", name).strip("/"), client)
+                cnt = upload_directory_to_s3(output_dir, *effective_s3_location(job_config, name),
+                                             client)
                 _clog(log_path, "INFO", f"[VOD:{name}] Final S3 upload: {cnt} files")
             except Exception as e:
                 _clog(log_path, "ERROR", f"[VOD:{name}] Final S3 upload error: {e}")
@@ -809,7 +810,7 @@ def _run_hls_pipeline(pinfo, job_config, input_url, variants, clips_sec, fps, go
     if video_segments and not top_is_av1:
         first_ts = os.path.join(output_dir, video_segments[0][2])
         if os.path.exists(first_ts):
-            mpegts_base = _get_first_pts_90k("ffprobe", first_ts)
+            mpegts_base = _get_first_pts_90k(get_settings().ffprobe_path, first_ts)
     logging.info(f"[VOD:{name}] subtitle MPEGTS base = {mpegts_base}")
 
     # 5) Subtitles: convert -> parse -> clip/offset onto compacted timeline ->
@@ -893,12 +894,7 @@ def _build_playback_url(job_config: dict) -> str:
     dest = job_config.get("output_destination", "LOCAL").upper()
     master = job_config.get("master_filename", "master")
     if dest == "S3":
-        cf = job_config.get("s3_cloudfront_domain", "").rstrip("/")
-        s3_path = job_config.get("s3_path", "").strip("/")
-        if cf:
-            return f"{cf}/{s3_path}/{master}.m3u8"
-        bucket = job_config.get("s3_bucket", "")
-        return f"https://{bucket}.s3.us-east-1.amazonaws.com/{s3_path}/{master}.m3u8"
+        return s3_playback_url(job_config, master, job_config.get("name", ""))
     elif dest == "MEDIAPACKAGE":
         return job_config.get("mediapackage_url", "")
     local = job_config.get("local_path", "/tmp/output")

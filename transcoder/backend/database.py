@@ -1,7 +1,5 @@
-import os
 import logging
-from urllib.parse import quote_plus
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, inspect
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
 from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, Enum, ForeignKey
 from sqlalchemy.dialects.mysql import LONGTEXT
@@ -11,15 +9,8 @@ from datetime import datetime
 # dialects fall back to plain TEXT so the models stay portable for tests.
 _XML_TEXT = Text().with_variant(LONGTEXT, "mysql")
 
-DB_HOST = os.getenv("DB_HOST", "localhost")
-DB_PORT = os.getenv("DB_PORT", "3306")
-DB_USER = os.getenv("DB_USER", "root")
-DB_PASS = os.getenv("DB_PASS", "Piyush@23")
-DB_NAME = os.getenv("DB_NAME", "transcoder_db")
-
-# URL-encode password to handle special characters like @
-_encoded_pass = quote_plus(DB_PASS)
-DATABASE_URL = f"mysql+pymysql://{DB_USER}:{_encoded_pass}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+# Connection settings come only from config.get_settings() (backend/.env). There are no
+# credential defaults in code.
 
 
 class Base(DeclarativeBase):
@@ -109,46 +100,71 @@ engine = None
 SessionLocal = None
 
 
-def init_db():
-    global engine, SessionLocal
-    try:
-        # Ensure database exists
-        root_engine = create_engine(
-            f"mysql+pymysql://{DB_USER}:{_encoded_pass}@{DB_HOST}:{DB_PORT}/",
-            echo=False,
-        )
-        with root_engine.connect() as conn:
-            conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{DB_NAME}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"))
-            conn.commit()
-        root_engine.dispose()
+def init_db(settings=None):
+    """Connect, create tables, and apply pending column additions.
 
-        engine = create_engine(DATABASE_URL, echo=False, pool_pre_ping=True, pool_recycle=3600)
+    Deployed environments connect to a pre-created database with a least-privilege user.
+    Only a developer's own MySQL (DB_CREATE_DATABASE, on by default for TRANSCODER_ENV=local)
+    gets CREATE DATABASE. Returns False instead of raising, so the API still serves its
+    health endpoint and reports the database as down."""
+    global engine, SessionLocal
+    from config import get_settings
+    s = settings or get_settings()
+
+    if s.db_engine == "mysql":
+        missing = [k for k, v in (("DB_HOST", s.db_host), ("DB_USER", s.db_user),
+                                  ("DB_PASSWORD", s.db_password), ("DB_NAME", s.db_name)) if not v]
+        if missing:
+            logging.error(f"Database not configured: set {', '.join(missing)} in backend/.env")
+            return False
+
+    try:
+        if s.db_engine == "mysql" and s.db_create_database:
+            server = create_engine(s.server_url(), echo=False)
+            with server.connect() as conn:
+                conn.execute(text(
+                    f"CREATE DATABASE IF NOT EXISTS `{s.db_name}` "
+                    f"CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"))
+                conn.commit()
+            server.dispose()
+
+        if s.db_engine == "sqlite":
+            s.data_dir.mkdir(parents=True, exist_ok=True)
+            engine = create_engine(s.database_url(), echo=False,
+                                   connect_args={"check_same_thread": False})
+        else:
+            engine = create_engine(s.database_url(), echo=False, pool_pre_ping=True,
+                                   pool_recycle=3600, pool_size=s.db_pool_size,
+                                   max_overflow=s.db_pool_size)
         Base.metadata.create_all(engine)
         _run_light_migrations(engine)
         SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-        logging.info(f"Database initialized: {DB_NAME}")
+        where = s.db_name if s.db_engine == "mysql" else s.database_url()
+        logging.info(f"Database initialized: {s.db_engine} {where}")
         return True
     except Exception as e:
-        logging.error(f"Database initialization failed: {e}")
+        # The driver's own message (e.g. "Access denied for user ...") never contains the
+        # password; the connection URL, which does, is never logged.
+        detail = getattr(e, "orig", None) or e
+        logging.error(f"Database initialization failed: {type(e).__name__}: {detail}")
         return False
 
 
 def _run_light_migrations(engine):
     """Add columns introduced after a table was first created. create_all()
-    never ALTERs existing tables, so new columns (e.g. av1_preset) need this."""
+    never ALTERs existing tables, so new columns (e.g. av1_preset) need this.
+    Uses the SQLAlchemy inspector, so it works on MySQL and sqlite alike."""
     migrations = [
         ("job_variants", "av1_preset", "ALTER TABLE job_variants ADD COLUMN av1_preset INT"),
         ("job_variants", "av1_segment_ext", "ALTER TABLE job_variants ADD COLUMN av1_segment_ext VARCHAR(8)"),
-        ("jobs", "loop_input", "ALTER TABLE jobs ADD COLUMN loop_input TINYINT(1) DEFAULT 0"),
+        ("jobs", "loop_input", "ALTER TABLE jobs ADD COLUMN loop_input BOOLEAN DEFAULT 0"),
     ]
+    insp = inspect(engine)
     with engine.connect() as conn:
         for table, column, ddl in migrations:
             try:
-                exists = conn.execute(text(
-                    "SELECT COUNT(*) FROM information_schema.columns "
-                    "WHERE table_schema = :db AND table_name = :t AND column_name = :c"
-                ), {"db": DB_NAME, "t": table, "c": column}).scalar()
-                if not exists:
+                existing = {c["name"] for c in insp.get_columns(table)}
+                if column not in existing:
                     conn.execute(text(ddl))
                     conn.commit()
                     logging.info(f"Migration: added {table}.{column}")
