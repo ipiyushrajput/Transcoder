@@ -55,3 +55,22 @@ def configure_logging(settings) -> None:
     # Request lines are nginx's job; werkzeug's would duplicate them.
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
     _CONFIGURED = True
+
+
+def rotate_channel_log(path, keep: int = 3) -> None:
+    """Keep the previous runs of a channel's log: name.log -> name.log.1 -> ... -> .{keep}.
+
+    Channel logs are named after the channel, so a re-run (or a live edit/restart) would
+    otherwise overwrite the log of the run before it — often the one being investigated."""
+    import os
+    p = str(path)
+    if not os.path.exists(p) or os.path.getsize(p) == 0:
+        return
+    for i in range(keep, 0, -1):
+        src = p if i == 1 else f"{p}.{i - 1}"
+        dst = f"{p}.{i}"
+        if os.path.exists(src):
+            try:
+                os.replace(src, dst)
+            except OSError:
+                pass

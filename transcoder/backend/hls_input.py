@@ -186,12 +186,23 @@ def _default_fetch(url: str, timeout: int = DEFAULT_TIMEOUT) -> Tuple[str, str]:
     """Fetch a playlist. Returns (text, final_url_after_redirects)."""
     if requests is None:
         raise HlsInputError("The 'requests' library is unavailable; cannot read HLS playlists")
+    from safety import check_input_url, UnsafeRequest
+    try:
+        check_input_url(url, "Playlist URL")
+    except UnsafeRequest as e:
+        raise HlsInputError(str(e)) from e
     try:
         resp = requests.get(url, timeout=timeout, headers={"User-Agent": "Transcoder/1.0"})
         resp.raise_for_status()
     except Exception as e:
         raise HlsInputError(f"Could not fetch HLS playlist: {e}") from e
-    return resp.text, (resp.url or url)
+    final = resp.url or url
+    if final != url:
+        try:
+            check_input_url(final, "Playlist redirect")
+        except UnsafeRequest as e:
+            raise HlsInputError(str(e)) from e
+    return resp.text, final
 
 
 def looks_like_hls(url: str, input_type: str = "") -> bool:
@@ -208,7 +219,8 @@ def resolve_live_input(url: str,
                        input_type: str = "HLS",
                        timeout: int = DEFAULT_TIMEOUT,
                        fetch: Optional[Callable[..., Tuple[str, str]]] = None,
-                       probe_finite: bool = True) -> dict:
+                       probe_finite: bool = True,
+                       guard: Optional[Callable[[str], None]] = None) -> dict:
     """Resolve a live input URL to the URL FFmpeg should actually read.
 
     For an HLS master playlist this returns the highest-quality variant's media
@@ -285,6 +297,16 @@ def resolve_live_input(url: str,
             "(it may contain only I-frame renditions or be malformed).")
         result["warnings"].append(f"{result['error']} Using the master URL as-is.")
         return result
+
+    # A manifest is untrusted input: its variant URIs may point anywhere, including hosts
+    # the master's own URL check would never have allowed. Check what FFmpeg will read.
+    if guard is not None:
+        try:
+            guard(best["url"])
+        except Exception as e:
+            result["error"] = f"The selected variant URL was refused: {e}"
+            result["warnings"].append(f"{result['error']} Using the master URL as-is.")
+            return result
 
     result["selected_variant"] = best
     result["url"] = best["url"]

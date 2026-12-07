@@ -21,12 +21,27 @@ def validate_input_url(url: str) -> dict:
         result["message"] = "Input URL is empty"
         return result
 
+    # Never let the probe reach internal hosts or the metadata service (see safety.py).
+    from safety import check_input_url, UnsafeRequest
+    try:
+        check_input_url(url)
+    except UnsafeRequest as e:
+        result["message"] = str(e)
+        return result
+
     # HTTP/HTTPS URL check
     if url.startswith(("http://", "https://")):
         try:
             resp = requests.head(url, timeout=15, allow_redirects=True, verify=False)
             if resp.status_code == 405:
                 resp = requests.get(url, timeout=15, allow_redirects=True, verify=False, stream=True)
+            # A redirect may lead somewhere the original URL did not: check where it landed.
+            if resp.url and resp.url != url:
+                try:
+                    check_input_url(resp.url, "Redirect target")
+                except UnsafeRequest as e:
+                    result["message"] = str(e)
+                    return result
             if resp.status_code == 403:
                 result["message"] = "Access denied (HTTP 403)"
                 return result

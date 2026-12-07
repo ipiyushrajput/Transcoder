@@ -1,0 +1,148 @@
+"""Health and metrics.
+
+- GET /api/health  — what the UI's health pill and operators read (public path
+  /transcoder/health): database, schema revision, ffmpeg/ffprobe, the AV1 encoders this
+  build has, free disk, and what is running. Always 200 while the process can answer;
+  `status` is "ok" or "degraded" and `degraded` names what is wrong. The ALB checks
+  /transcoder/healthz instead, which nginx answers without touching the backend.
+- GET /api/metrics — Prometheus text format. nginx/ALB restrict it to the monitoring net.
+"""
+import subprocess
+import time
+
+from flask import Blueprint, Response, jsonify
+from sqlalchemy import text
+
+from config import get_settings
+
+health_bp = Blueprint("health", __name__, url_prefix="/api")
+
+_TOOL_CACHE = {}
+_TOOL_TTL_S = 300
+
+
+def _tool_version(path: str) -> dict:
+    """`<tool> -version`, cached for five minutes (health is polled)."""
+    hit = _TOOL_CACHE.get(path)
+    if hit and time.monotonic() - hit[0] < _TOOL_TTL_S:
+        return hit[1]
+    try:
+        out = subprocess.run([path, "-hide_banner", "-version"], capture_output=True,
+                             text=True, timeout=10)
+        first = (out.stdout or "").splitlines()[0] if out.stdout else ""
+        info = {"ok": out.returncode == 0, "version": first, "path": path}
+    except Exception as e:
+        info = {"ok": False, "version": "", "path": path, "detail": f"{path}: {e}"}
+    _TOOL_CACHE[path] = (time.monotonic(), info)
+    return info
+
+
+def _database() -> dict:
+    import database
+    if database.engine is None or database.SessionLocal is None:
+        return {"ok": False, "detail": "The database is not connected; jobs are not persisted."}
+    try:
+        with database.engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "detail": f"The database does not answer: {type(e).__name__}"}
+
+
+def _schema() -> dict:
+    import database
+    if database.engine is None:
+        return {"ok": False, "detail": "No database connection."}
+    from migrations import schema_status
+    return schema_status(database.engine)
+
+
+def _disk(settings) -> dict:
+    from safety import disk_free_bytes
+    free = disk_free_bytes(settings.work_dir)
+    need = settings.min_free_disk_gb * 1024 ** 3
+    return {"ok": free >= need, "path": str(settings.work_dir),
+            "free_gb": round(free / 1024 ** 3, 1), "min_free_gb": settings.min_free_disk_gb,
+            "detail": "" if free >= need else
+            f"Only {free / 1024 ** 3:.1f} GB free in {settings.work_dir}; new jobs are refused."}
+
+
+def _running() -> dict:
+    from vod_transcoder import list_active_vod_jobs
+    from live_transcoder import list_active_live_channels
+    return {
+        "vod_running": sum(1 for j in list_active_vod_jobs() if j.get("status") == "RUNNING"),
+        "live_running": len(list_active_live_channels()),
+    }
+
+
+@health_bp.route("/health", methods=["GET"])
+def health():
+    s = get_settings()
+    from av1_utils import available_av1_encoders
+
+    av1 = available_av1_encoders()
+    checks = {
+        "database": _database(),
+        "schema": _schema(),
+        "ffmpeg": _tool_version(s.ffmpeg_path),
+        "ffprobe": _tool_version(s.ffprobe_path),
+        "av1": {"ok": True, "available": sorted(av1) if av1 is not None else None},
+        "disk": _disk(s),
+    }
+    if checks["database"]["ok"] is False:
+        checks["schema"] = {"ok": False, "detail": "Database unavailable."}
+    degraded = [name for name, c in checks.items() if not c.get("ok", True)]
+    return jsonify({
+        "status": "ok" if not degraded else "degraded",
+        "service": "transcoder-api",
+        "env": s.env,
+        "degraded": degraded,
+        "checks": checks,
+        "running": _running(),
+        "limits": {"max_vod_jobs": s.max_vod_jobs, "max_live_channels": s.max_live_channels},
+    }), 200
+
+
+@health_bp.route("/metrics", methods=["GET"])
+def metrics():
+    s = get_settings()
+    from live_transcoder import _live_channels
+    from safety import disk_free_bytes
+
+    lines = []
+
+    def metric(name, kind, help_text, samples):
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} {kind}")
+        for labels, value in samples:
+            label = ",".join(f'{k}="{v}"' for k, v in labels.items())
+            lines.append(f"{name}{{{label}}} {value}" if label else f"{name} {value}")
+
+    env = {"env": s.env}
+    running = _running()
+    metric("transcoder_up", "gauge", "1 while the API answers.", [(env, 1)])
+    metric("transcoder_vod_jobs_running", "gauge", "VOD jobs encoding now.",
+           [(env, running["vod_running"])])
+    metric("transcoder_live_channels_running", "gauge", "Live channels on air now.",
+           [(env, running["live_running"])])
+    metric("transcoder_live_loop_restarts", "gauge",
+           "Loop restarts summed over the running live channels.",
+           [(env, sum(int(p.get("restart_count", 0)) for p in list(_live_channels.values())))])
+    metric("transcoder_work_disk_free_bytes", "gauge", "Free bytes on the work volume.",
+           [(env, disk_free_bytes(s.work_dir))])
+    db = _database()
+    metric("transcoder_database_up", "gauge", "1 when the database answers.",
+           [(env, 1 if db["ok"] else 0)])
+    if db["ok"]:
+        import database
+        from database import Job
+        from sqlalchemy import func
+        session = database.SessionLocal()
+        try:
+            rows = session.query(Job.type, Job.status, func.count()).group_by(Job.type, Job.status).all()
+        finally:
+            session.close()
+        metric("transcoder_jobs", "gauge", "Jobs in the database by type and status.",
+               [({**env, "type": t, "status": st}, n) for t, st, n in rows])
+    return Response("\n".join(lines) + "\n", mimetype="text/plain; version=0.0.4")

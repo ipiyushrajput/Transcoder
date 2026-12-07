@@ -22,11 +22,12 @@ class Job(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     job_id = Column(String(36), unique=True, nullable=False, index=True)
-    type = Column(Enum("VOD", "LIVE"), nullable=False)
+    type = Column(Enum("VOD", "LIVE"), nullable=False, index=True)
     status = Column(
         Enum("PENDING", "RUNNING", "COMPLETED", "FAILED", "STOPPED"),
         default="PENDING",
         nullable=False,
+        index=True,
     )
     name = Column(String(255))
     input_url = Column(Text)
@@ -58,7 +59,7 @@ class Job(Base):
     error_message = Column(Text)
     started_at = Column(DateTime)
     completed_at = Column(DateTime)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
@@ -136,8 +137,12 @@ def init_db(settings=None):
             engine = create_engine(s.database_url(), echo=False, pool_pre_ping=True,
                                    pool_recycle=3600, pool_size=s.db_pool_size,
                                    max_overflow=s.db_pool_size)
-        Base.metadata.create_all(engine)
-        _run_light_migrations(engine)
+        # Schema is owned by Alembic. Locally it is applied on startup; deployed
+        # environments migrate during install (python -m migrations upgrade) and any
+        # drift shows in /api/health rather than as a surprise schema change at boot.
+        if s.auto_migrate:
+            import migrations
+            migrations.upgrade(engine)
         SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
         where = s.db_name if s.db_engine == "mysql" else s.database_url()
         logging.info(f"Database initialized: {s.db_engine} {where}")

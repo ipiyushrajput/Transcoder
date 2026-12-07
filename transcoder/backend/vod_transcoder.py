@@ -34,7 +34,7 @@ from av1_utils import is_av1, variants_use_av1, av1_video_args, av1_codecs_strin
 # In-memory job registry
 _vod_jobs = {}
 _vod_locks = {}
-_executor = ThreadPoolExecutor(max_workers=4)
+_executor = ThreadPoolExecutor(max_workers=max(1, get_settings().max_vod_jobs))
 _job_log_paths = {}  # job_id -> log_path (survives job cleanup for log retrieval)
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -525,7 +525,9 @@ def start_vod_job(job_config: dict, db_update_callback=None) -> dict:
     name = job_config.get("name", job_id)
     logging.info(f"[VOD:{name}] Starting job {job_id}")
 
-    tmp_dir = tempfile.mkdtemp(prefix=f"vod_{job_id[:8]}_")
+    work_root = get_settings().work_dir
+    work_root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix=f"vod_{job_id[:8]}_", dir=str(work_root))
     dest = job_config.get("output_destination", "LOCAL").upper()
     _local_path = job_config.get("local_path", "").strip()
     output_dir = _local_path if (dest == "LOCAL" and _local_path) else os.path.join(tmp_dir, "output")
@@ -534,6 +536,8 @@ def start_vod_job(job_config: dict, db_update_callback=None) -> dict:
     safe_name = _sanitize_filename(name)
     log_path = os.path.join(_LOGS_DIR, f"{safe_name}.log")
     _job_log_paths[job_id] = log_path
+    from logging_setup import rotate_channel_log
+    rotate_channel_log(log_path)
     Path(log_path).write_text(f"--- VOD job {name} ({job_id}) started {datetime.utcnow().isoformat()} ---\n")
 
     lock = threading.Lock()

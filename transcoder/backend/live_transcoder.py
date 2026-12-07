@@ -18,7 +18,8 @@ from hls_input import resolve_live_input, should_loop
 
 _live_channels = {}
 _live_locks = {}
-_executor = ThreadPoolExecutor(max_workers=10)
+# One supervisor thread per running channel, so the pool must fit the cap.
+_executor = ThreadPoolExecutor(max_workers=max(1, get_settings().max_live_channels) + 2)
 _channel_log_paths = {}  # channel_id -> log_path (survives cleanup for log retrieval)
 
 # Loop supervision: a run shorter than this is treated as a failed start rather
@@ -248,7 +249,9 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
 
     logging.info(f"[LIVE:{name}] Starting channel {channel_id}")
 
-    tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_")
+    work_root = get_settings().work_dir
+    work_root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_", dir=str(work_root))
 
     # When destination is LOCAL and a path is provided, write segments directly
     # there; otherwise use a sub-dir of tmp_dir (for S3 / MediaPackage).
@@ -275,7 +278,9 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     # Resolve an ABR master playlist down to its highest-quality variant so
     # FFmpeg reads one media playlist directly instead of re-fetching the
     # master. Failures here degrade to the original URL (never block a start).
-    resolution = resolve_live_input(input_url, input_type)
+    from safety import check_input_url
+    resolution = resolve_live_input(input_url, input_type,
+                                    guard=lambda u: check_input_url(u, "Variant URL"))
     for warn in resolution.get("warnings", []):
         logging.warning(f"[LIVE:{name}] {warn}")
     if resolution.get("is_master") and resolution.get("selected_variant"):
@@ -339,6 +344,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     # dir (see build_live_hls_command) — this keeps the init segment and media
     # segments together regardless of OS path separators.
     ff_cwd = output_dir if (output_type == "HLS" and variants_use_av1(variants)) else None
+    from logging_setup import rotate_channel_log
+    rotate_channel_log(log_path)
     with open(log_path, "w") as log_f:
         process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
 

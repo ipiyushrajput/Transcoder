@@ -29,16 +29,25 @@ def create_app(settings=None, init_database: bool = True) -> Flask:
     # matters for the Vite dev server and for direct calls. Never "*".
     CORS(app, resources={r"/api/*": {"origins": list(s.cors_origins)}})
 
-    if init_database and not init_db(s):
+    db_ok = init_database and init_db(s)
+    if init_database and not db_ok:
         logging.warning("Database unavailable — running without persistence")
 
     from routes.vod_routes import vod_bp
     from routes.live_routes import live_bp
     from routes.common_routes import common_bp
+    from routes.health_routes import health_bp
 
     app.register_blueprint(vod_bp)
     app.register_blueprint(live_bp)
     app.register_blueprint(common_bp)
+    app.register_blueprint(health_bp)
+
+    if init_database:
+        # Clear what a previous process left behind (work dirs, RUNNING rows) before the
+        # first request. See lifecycle.py.
+        from lifecycle import on_startup
+        on_startup(s)
 
     @app.route("/health", methods=["GET"])
     def liveness():

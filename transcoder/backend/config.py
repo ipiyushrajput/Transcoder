@@ -135,6 +135,11 @@ class Settings:
     max_vod_jobs: int
     max_live_channels: int
     resume_live: bool
+    min_free_disk_gb: int
+    log_retention_days: int
+    # Apply pending schema migrations at startup. On for local; deployed environments
+    # migrate explicitly during install (deploy/install.sh) and report drift in /api/health.
+    auto_migrate: bool
 
     # Storage
     s3_bucket: str
@@ -230,6 +235,9 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         max_vod_jobs=_int("MAX_VOD_JOBS", 4),
         max_live_channels=_int("MAX_LIVE_CHANNELS", 10),
         resume_live=_bool("TRANSCODER_RESUME_LIVE", True),
+        min_free_disk_gb=_int("MIN_FREE_DISK_GB", 5),
+        log_retention_days=_int("LOG_RETENTION_DAYS", 30),
+        auto_migrate=_bool("DB_AUTO_MIGRATE", local),
         s3_bucket=_str("S3_BUCKET"),
         s3_prefix=_str("S3_PREFIX").strip("/"),
         s3_region=_str("S3_REGION") or _str("AWS_REGION") or _str("AWS_DEFAULT_REGION"),

@@ -283,3 +283,11 @@ def test_live_start_refused_when_channel_cap_reached(app_client, monkeypatch):
     resp = app_client.post("/api/live/start", json=BASE_PAYLOAD)
     assert resp.status_code == 429
     assert _jobs(app_client) == []
+
+
+def test_start_and_edit_record_the_ffmpeg_pid(app_client):
+    """The startup reconcile needs the PID to stop an FFmpeg a crash left running."""
+    cid = _start_channel(app_client)
+    assert _jobs(app_client)[0].process_pid == 4242
+    app_client.post("/api/live/update", json={**BASE_PAYLOAD, "channel_id": cid, "auto_start": False})
+    assert _jobs(app_client)[0].process_pid is None

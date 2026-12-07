@@ -7,12 +7,14 @@ from input_validator import validate_input_url, parse_probe_info
 from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
                              list_active_live_channels)
 from config import get_settings
+from safety import check_job_urls, confine_output_path, ensure_free_space, UnsafeRequest
 from av1_utils import validate_av1_variants
 
 live_bp = Blueprint("live", __name__, url_prefix="/api/live")
 
 
-def _save_live_job_to_db(channel_config: dict, channel_id: str, playback_url: str):
+def _save_live_job_to_db(channel_config: dict, channel_id: str, playback_url: str,
+                         pid: int = None):
     db = get_db()
     if not db:
         return
@@ -41,6 +43,9 @@ def _save_live_job_to_db(channel_config: dict, channel_id: str, playback_url: st
             preset=channel_config.get("preset", "ultrafast"),
             loop_input=bool(channel_config.get("loop_input", False)),
             playback_url=playback_url,
+            # Recorded here, not by the start callback: the callback fires before this row
+            # exists. The startup reconcile uses it to stop an FFmpeg a crash left behind.
+            process_pid=pid,
             started_at=datetime.utcnow(),
         )
         db.add(job)
@@ -153,6 +158,19 @@ def _validate_channel_request(data: dict):
     av1_error = validate_av1_variants(data.get("variants", []))
     if av1_error:
         return av1_error, 400
+    url_error = check_job_urls(data)
+    if url_error:
+        return url_error, 400
+    if ((data.get("output_type") or "HLS").upper() == "HLS"
+            and (data.get("output_destination") or "LOCAL").upper() == "LOCAL"):
+        try:
+            # Normalised in place, so the stored and the used path are the same one.
+            data["local_path"] = confine_output_path(data.get("local_path", ""), data.get("name", ""))
+        except UnsafeRequest as e:
+            return str(e), 400
+    space_error = ensure_free_space()
+    if space_error:
+        return space_error, 507
     return None, None
 
 
@@ -177,7 +195,8 @@ def start_channel():
     if not result["success"]:
         return jsonify({"error": result.get("error", "Failed to start channel")}), 500
 
-    _save_live_job_to_db(channel_config, channel_id, result.get("playback_url", ""))
+    _save_live_job_to_db(channel_config, channel_id, result.get("playback_url", ""),
+                         result.get("pid"))
 
     return jsonify({
         "message": "Live channel started successfully",
@@ -207,7 +226,8 @@ def channel_status(channel_id):
     return jsonify(status), 200
 
 
-def _apply_config_to_job(db, job: Job, cfg: dict, playback_url: str, status: str):
+def _apply_config_to_job(db, job: Job, cfg: dict, playback_url: str, status: str,
+                         pid: int = None):
     """Overwrite an existing Job row (and its variants) in place. The job_id is
     never touched — editing must update the record, not create a duplicate."""
     job.name = cfg.get("name", job.name)
@@ -230,6 +250,7 @@ def _apply_config_to_job(db, job: Job, cfg: dict, playback_url: str, status: str
     job.preset = cfg.get("preset")
     job.loop_input = bool(cfg.get("loop_input", False))
     job.status = status
+    job.process_pid = pid
     if playback_url:
         job.playback_url = playback_url
     job.error_message = None
@@ -319,7 +340,8 @@ def update_channel():
 
         # 3) Persist the edited config onto the existing row.
         new_status = "RUNNING" if auto_start else (job.status if not was_running else "STOPPED")
-        _apply_config_to_job(db, job, channel_config, playback_url, new_status)
+        _apply_config_to_job(db, job, channel_config, playback_url, new_status,
+                             result.get("pid") if auto_start else None)
         db.commit()
 
         return jsonify({
