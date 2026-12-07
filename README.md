@@ -1,341 +1,226 @@
-# Transcoder System — Architecture Reference
+# Inhouse Transcoder — Samsung TV Plus
 
-A production-grade media transcoding platform modeled after AWS MediaConvert (VOD) and AWS MediaLive (live), built on a Python/Flask backend and a React/MUI frontend. FFmpeg is the core processing engine for all encode and packaging operations.
+A self-hosted media transcoding platform for VOD (in the spirit of AWS MediaConvert) and live
+channels (in the spirit of AWS MediaLive). Python/Flask backend served by gunicorn, a React +
+TypeScript frontend in StreamLens's **Signal Clarity** design system, MySQL for job state and
+FFmpeg for every encode and package.
 
----
+It is deployed like StreamLens (Rebuffer-Analyzer): one EC2 instance per environment behind the
+shared ALB, under the path **`/transcoder/`**, configured only from a git-ignored `backend/.env`.
+
+| Document | For |
+|---|---|
+| [`docs/INFRA_REQUEST.md`](docs/INFRA_REQUEST.md) | The infra team: ports, ALB, security groups, EC2, RDS, S3, IAM, CloudFront |
+| [`docs/PRODUCTION_DEPLOYMENT.md`](docs/PRODUCTION_DEPLOYMENT.md) | Installing, upgrading, operating and verifying an environment |
+| [`docs/PRODUCTION_READINESS_PLAN.md`](docs/PRODUCTION_READINESS_PLAN.md) | The phased plan this setup was built from |
+| This README | Architecture, local development, API and FFmpeg reference |
 
 ## Table of Contents
 
-1. [Repository Layout](#repository-layout)
-2. [Setup](#setup)
-3. [Backend Architecture](#backend-architecture)
-4. [Frontend Architecture](#frontend-architecture)
-5. [Database Schema](#database-schema)
-6. [API Reference](#api-reference)
-7. [FFmpeg Command Structure](#ffmpeg-command-structure)
-8. [ESAM Ad Signaling](#esam-ad-signaling)
-9. [S3 Upload Strategy](#s3-upload-strategy)
-10. [Video Templates](#video-templates)
-11. [Key Design Decisions](#key-design-decisions)
-12. [Legacy Scripts](#legacy-scripts)
+- [Environments, URLs and ports](#environments-urls-and-ports)
+- [Repository Layout](#repository-layout)
+- [Local Development](#local-development)
+- [Configuration (`backend/.env`)](#configuration-backendenv)
+- [Backend Architecture](#backend-architecture)
+- [Frontend Architecture (Signal Clarity)](#frontend-architecture-signal-clarity)
+- [Database Schema](#database-schema)
+- [API Reference](#api-reference)
+- [FFmpeg Command Structure](#ffmpeg-command-structure)
+- [ESAM Ad Signaling](#esam-ad-signaling)
+- [S3 Upload Strategy](#s3-upload-strategy)
+- [Video Templates](#video-templates)
+- [Live Transcoder Behaviour](#live-transcoder-behaviour)
+- [Key Design Decisions](#key-design-decisions)
+- [Legacy Scripts](#legacy-scripts)
+
+---
+
+## Environments, URLs and ports
+
+`TRANSCODER_ENV` selects one row of the table in `backend/config.py`; `.env` can override any
+value. An unknown name stops the backend at startup.
+
+| `TRANSCODER_ENV` | UI | API |
+|---|---|---|
+| `local` (default) | `http://localhost:5173/transcoder/` (dev) · `:8090` (`make serve`) | same origin, `/transcoder/api/*` |
+| `dev` | `https://tvplus-self-serve-dev.samsungcloud.tv/transcoder/` | `https://tvplus-self-serve-dev.samsungcloud.tv/transcoder/api/*` |
+| `stg` | `https://tvplus-self-serve-stg.samsungcloud.tv/transcoder/` *(host to confirm)* | `…/transcoder/api/*` |
+| `prd` | `https://tvplus-self-serve.samsungcloud.tv/transcoder/` *(host to confirm)* | `…/transcoder/api/*` |
+
+| Port | What | Reachable from |
+|---|---|---|
+| **8090** | nginx: the UI and the API under `/transcoder/` | the ALB only |
+| **8020** | backend (gunicorn), `127.0.0.1` | the instance itself only |
+| *never* | 8001 (Metanalyser), 8010 and 8080 (StreamLens) | — |
+
+The ALB health check is `GET /transcoder/healthz` (nginx alone). `/transcoder/health` is the
+backend's full health report.
 
 ---
 
 ## Repository Layout
 
 ```
-transcoder/
-├── backend/
-│   ├── app.py                    # Flask entry point, port 5001
-│   ├── database.py               # MySQL connection (PyMySQL + SQLAlchemy)
-│   ├── vod_transcoder.py         # VOD FFmpeg engine
-│   ├── live_transcoder.py        # Live FFmpeg engine
-│   ├── esam_processor.py         # ESAM XML parser & HLS marker injector
-│   ├── input_validator.py        # ffprobe-based input validation
-│   ├── s3_uploader.py            # S3 upload with watchdog file watcher
-│   ├── requirements.txt
-│   └── routes/
-│       ├── vod_routes.py         # VOD API endpoints
-│       ├── live_routes.py        # Live API endpoints
-│       └── common_routes.py      # Shared: jobs, status, probe, templates
-└── frontend/
-    ├── package.json              # React + Vite + MUI
-    ├── index.html
-    ├── vite.config.js
-    └── src/
-        ├── main.jsx
-        ├── App.jsx
-        ├── api/transcoder.js     # Axios client, base URL http://localhost:5001
-        ├── components/
-        │   ├── TranscoderPage.jsx     # Mode toggle: VOD | LIVE
-        │   ├── VOD/
-        │   │   ├── VODTranscoder.jsx
-        │   │   ├── InputSection.jsx   # Input type, URL, validate, clips, subtitles
-        │   │   ├── OutputSection.jsx  # HLS/MP4, S3/local, segment config
-        │   │   ├── VideoAudioConfig.jsx  # Codec, bitrate, profile, template
-        │   │   └── AdSignaling.jsx    # ESAM SCC + MCC XML inputs
-        │   ├── Live/
-        │   │   ├── LiveTranscoder.jsx
-        │   │   ├── InputSection.jsx
-        │   │   ├── OutputSection.jsx
-        │   │   └── VideoAudioConfig.jsx
-        │   └── shared/
-        │       ├── JobsTable.jsx      # Active + history jobs table
-        │       └── JobDetailModal.jsx
-        └── theme/theme.js
+.
+├── Makefile                         # dev, serve, test, lint, migrate
+├── .github/workflows/ci.yml         # backend + frontend + deploy-script checks
+├── deploy/
+│   ├── prereqs-ubuntu.sh            # system packages (Python 3.12+, Node 22, nginx, FFmpeg …)
+│   ├── install.sh                   # idempotent install/upgrade of one environment
+│   ├── transcoder-backend.service   # systemd unit (gunicorn, KillMode=control-group)
+│   ├── transcoder-frontend.nginx.conf  # nginx site on :8090
+│   └── transcoder.logrotate         # per-channel FFmpeg logs
+├── docs/                            # INFRA_REQUEST, PRODUCTION_DEPLOYMENT, plan, screenshots
+└── transcoder/
+    ├── backend/
+    │   ├── config.py                # Settings from backend/.env; local/dev/stg/prd table
+    │   ├── .env.example             # every setting, documented (copy to .env)
+    │   ├── app.py · wsgi.py · gunicorn.conf.py
+    │   ├── database.py              # SQLAlchemy models (MySQL; sqlite for tests/laptops)
+    │   ├── migrations.py · alembic/ # schema migrations (python -m migrations upgrade|status)
+    │   ├── lifecycle.py             # startup: reconcile jobs after a restart, cleanup
+    │   ├── safety.py                # output confinement, input-URL (SSRF) guard, disk check
+    │   ├── logging_setup.py         # JSON logs to stdout outside local; per-run log rotation
+    │   ├── vod_transcoder.py        # clip -> merge -> segment VOD pipeline
+    │   ├── live_transcoder.py       # live HLS/RTMP, loop input, restart supervision
+    │   ├── hls_input.py             # ABR master -> best variant; finiteness detection
+    │   ├── av1_utils.py             # AV1 encoder args, detection, validation
+    │   ├── esam_processor.py · subtitle_processor.py · time_utils.py
+    │   ├── input_validator.py · s3_uploader.py
+    │   ├── routes/                  # vod, live, common, health (Flask blueprints)
+    │   └── tests/                   # pytest, offline (sqlite, injected network)
+    └── frontend/
+        ├── tailwind.config.js       # Signal Clarity tokens (verbatim from StreamLens)
+        ├── vite.config.ts           # base /transcoder/, dev proxy strips the prefix
+        ├── nginx/transcoder-locations.conf.template
+        └── src/
+            ├── App.tsx · main.tsx   # shell: rail + routed pages (/vod, /live, /jobs)
+            ├── api/                 # typed client (fetch) and API types
+            ├── components/          # ui/ (StreamLens primitives), layout/ (rail, header),
+            │                        # CollapsibleCard, Modal, VariantLadder, InputUrlField
+            ├── pages/               # VodPage, LivePage, JobsPage
+            ├── lib/                 # prefill/clone/edit, status, AV1, formatting (+ tests)
+            └── theme/               # index.css (StreamLens), transcoder.css (additions)
 ```
 
 ---
 
-## Setup
+## Local Development
 
-### Prerequisites
-
-- Python 3.10+
-- Node.js 18+
-- MySQL 8.x running at `localhost:3306`
-- FFmpeg with libx264 and libx265 support (ffprobe must also be on PATH or configured)
-- AWS credentials configured if S3 or MediaPackage destinations are used
-
-### Backend
+Prerequisites: Python 3.12+, Node 20+, FFmpeg (with ffprobe) on `PATH`, and either a MySQL 8
+server or nothing at all (sqlite).
 
 ```bash
-cd transcoder/backend
-pip install -r requirements.txt
-python app.py          # starts on http://localhost:5001
+make install                         # backend venv + frontend node_modules
+cp transcoder/backend/.env.example transcoder/backend/.env
+# Quickest: no MySQL needed
+echo "DB_ENGINE=sqlite" >> transcoder/backend/.env
+make dev                             # backend :8020 + Vite :5173 -> http://localhost:5173/transcoder/
 ```
 
-**requirements.txt** key packages:
+With your own MySQL, set `DB_HOST`, `DB_USER`, `DB_PASSWORD` and `DB_NAME` in `.env` instead;
+locally the database is created and migrated on startup (`DB_CREATE_DATABASE` and
+`DB_AUTO_MIGRATE` default to on for `TRANSCODER_ENV=local` only).
 
-| Package | Version | Purpose |
-|---|---|---|
-| flask | 3.0.3 | HTTP server |
-| flask-cors | 4.0.1 | Cross-origin requests from React dev server |
-| pydantic | 2.7.4 | Request body validation |
-| pymysql | 1.1.1 | MySQL driver |
-| sqlalchemy | 2.0.31 | ORM / connection pool |
-| flask-sqlalchemy | 3.1.1 | Flask-SQLAlchemy integration |
-| boto3 / botocore | 1.34.x | AWS S3 and MediaPackage SDK |
-| watchdog | 4.0.1 | Filesystem events for real-time S3 upload |
-| lxml | 5.2.2 | Fast ESAM XML parsing |
-| requests | 2.32.3 | HTTP input URL validation |
-| python-dotenv | 1.0.1 | .env file support |
+| Command | Does |
+|---|---|
+| `make dev` | Flask on :8020 and Vite on :5173, the API proxied under `/transcoder/api` |
+| `make serve` | gunicorn + the built bundle on `http://localhost:8090/transcoder/` (production-like) |
+| `make test` | backend pytest (offline) + frontend Vitest |
+| `make lint` | ruff + eslint + `tsc` |
+| `make migrate` / `make migrate-status` | apply / check schema migrations |
 
-### Database
+Windows works for development (`python app.py` and `npm run dev` in two terminals); production
+instances are Ubuntu.
 
-```sql
--- Connection
-host: localhost
-port: 3306
-user: root
-password: Piyush@23
-database: transcoder_db
-```
+---
 
-Run the schema migrations (see [Database Schema](#database-schema)) once before first start.
+## Configuration (`backend/.env`)
 
-### Frontend
+Every setting comes from the environment, which `backend/.env` fills; nothing secret has a
+default in code. [`transcoder/backend/.env.example`](transcoder/backend/.env.example) documents
+each one. The groups:
 
-```bash
-cd transcoder/frontend
-npm install
-npm run dev       # Vite dev server, proxies /api -> http://localhost:5001
-npm run build     # Production build to dist/
-```
+| Group | Keys |
+|---|---|
+| Environment | `TRANSCODER_ENV`, `TRANSCODER_PUBLIC_ORIGIN`, `TRANSCODER_CORS_ORIGINS` |
+| Service | `TRANSCODER_HOST` (127.0.0.1), `TRANSCODER_PORT` (8020), `TRANSCODER_BASE_PATH` (/transcoder) |
+| Database | `DB_ENGINE` (mysql/sqlite), `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_POOL_SIZE`, `DB_CREATE_DATABASE`, `DB_AUTO_MIGRATE` |
+| Directories | `TRANSCODER_DATA_DIR`, `TRANSCODER_WORK_DIR`, `TRANSCODER_LOG_DIR`, `TRANSCODER_OUTPUT_ROOT` |
+| Tools | `FFMPEG_PATH`, `FFPROBE_PATH` |
+| Limits | `MAX_VOD_JOBS`, `MAX_LIVE_CHANNELS`, `TRANSCODER_RESUME_LIVE`, `MIN_FREE_DISK_GB`, `LOG_RETENTION_DAYS` |
+| S3 | `S3_BUCKET`, `S3_PREFIX`, `S3_REGION`, `S3_ENDPOINT_URL`, `CLOUDFRONT_DOMAIN` (no access keys: the instance role) |
+| Inputs | `INPUT_ALLOW_PRIVATE_HOSTS`, `INPUT_ALLOW_LOCAL_FILES` (both on for local only) |
 
 ---
 
 ## Backend Architecture
 
-### app.py
+### Process model
 
-Flask application factory. Registers blueprints from `routes/`, initialises SQLAlchemy, and sets `CORS` to allow all origins. Runs on port **5001**.
+gunicorn runs **one worker with 16 threads** (`gunicorn.conf.py`). Running VOD jobs and live
+channels — their FFmpeg processes, progress and stop handles — live in the memory of the
+process that started them, so a second worker could not see them. Encodes run in background
+threads and FFmpeg child processes, never in request threads.
 
-```python
-app.run(host="0.0.0.0", port=5001, debug=False)
-```
+At startup (`lifecycle.py`) the backend brings the database in line with reality: VOD jobs left
+`RUNNING` by a previous process are marked `FAILED` ("interrupted by restart"), live channels
+that were running are resumed under the **same job id** (or marked `STOPPED` with
+`TRANSCODER_RESUME_LIVE=false`), an FFmpeg a crash left behind is stopped (by its recorded PID,
+verified through `/proc`), and orphaned work directories and old channel logs are removed.
+systemd's `KillMode=control-group` stops FFmpeg together with the service.
 
-### database.py
+### Modules
 
-Creates a SQLAlchemy engine against MySQL using PyMySQL as the dialect driver:
+| Module | Role |
+|---|---|
+| `config.py` | `Settings` read once from `backend/.env`; the environment table |
+| `app.py` / `wsgi.py` | `create_app()`: logging, CORS from the environment (never `*`), ProxyFix for one nginx hop, database, blueprints, startup reconcile |
+| `database.py` | Models `Job`, `JobVariant`, `JobClip`; `init_db()` connects (no root, no CREATE DATABASE outside local) and migrates when `DB_AUTO_MIGRATE` |
+| `migrations.py`, `alembic/` | Baseline + later migrations; adopts a pre-Alembic database without recreating it |
+| `safety.py` | LOCAL output confined to `TRANSCODER_OUTPUT_ROOT`; input/probe URLs refused when they resolve to private, link-local or metadata addresses; free-disk check; S3 bucket required |
+| `vod_transcoder.py` | Clip → merge → segment pipeline with frame-precise GOPs, uniform EXTINF, subtitle alignment, ESAM injection, AV1 in fMP4 |
+| `live_transcoder.py` | Live HLS / RTMP, ABR master resolution, loop input with restart supervision, AV1 in fMP4 |
+| `hls_input.py` | Master playlist → highest-resolution variant; finiteness (`#EXT-X-ENDLIST`) |
+| `av1_utils.py` | Per-library args (SVT-AV1, libaom, rav1e), detection of what FFmpeg has, validation |
+| `s3_uploader.py` | IAM-role S3 client; watchdog + periodic upload; S3 layout under `S3_PREFIX` |
+| `routes/health_routes.py` | `/api/health` (DB, schema, FFmpeg, AV1, disk, running) and `/api/metrics` (Prometheus) |
 
-```
-mysql+pymysql://root:Piyush@23@localhost:3306/transcoder_db
-```
-
-Exposes a `db` session factory used by all route modules. Connection pool settings follow SQLAlchemy defaults with `pool_recycle=3600` to survive MySQL's default 8-hour idle timeout.
-
-### vod_transcoder.py
-
-Orchestrates the full VOD pipeline in sequence:
-
-1. **Input validation** — delegates to `input_validator.py`
-2. **Clipping** — if `job_clips` rows exist, builds an `ffconcat` manifest for video and clips subtitle segments individually
-3. **Subtitle processing** — generates a separate HLS subtitle playlist (`channel_{lang}-vtt.m3u8`) then updates the master playlist with `#EXT-X-MEDIA:TYPE=SUBTITLES`
-4. **Audio normalisation (optional)** — two-pass loudnorm: analysis pass captures `input_i`, `input_lra`, `input_tp`; encode pass applies measured values
-5. **Multi-bitrate HLS encode** — single FFmpeg process with `filter_complex` split + per-stream codec parameters (see [FFmpeg Command Structure](#ffmpeg-command-structure))
-6. **MP4 output (optional)** — a separate FFmpeg pass writing a progressive MP4
-7. **ESAM injection** — post-encode, calls `esam_processor.py` to insert CUE-OUT/CUE-OUT-CONT/CUE-IN tags into variant playlists
-8. **Upload** — calls `s3_uploader.py` or copies to a local path
-
-The FFmpeg subprocess PID is stored in the `jobs.process_pid` column so the process can be killed via `POST /api/vod/stop`.
-
-### live_transcoder.py
-
-Handles continuous live streams. Key differences from VOD:
-
-- **Input types**: RTMP (`rtmp://`), SRT (`srt://`), HLS (`http(s)://`), or a local file looped with `-stream_loop -1`
-- **Output types**: HLS to S3 (real-time watchdog upload), HLS to local path, RTMP re-stream, or AWS MediaPackage ingest
-- **Playlist type**: `event` or `live` (sliding window controlled by `hls_list_size`)
-- Uses `subprocess.Popen` (non-blocking) so the Flask response returns immediately with the `job_id`
-- Process lifecycle is managed by a background monitor thread that updates `jobs.status` when FFmpeg exits
-
-MediaPackage ingest uses HTTP PUT with Basic Auth (`mediapackage_user` / `mediapackage_password`), passing the HLS output URL directly to FFmpeg's `-hls_segment_filename` as an HTTP destination.
-
-### esam_processor.py
-
-Implements the full ESAM (Event Signaling and Management) workflow:
-
-**Parsing** (`parse_esam_xml_string`):
-- Parses SCC (Signal Conditioning Configuration) XML using the CableLabs namespace `urn:cablelabs:iptvservices:esam:xsd:signal:1`
-- Extracts `NPTPoint.nptPoint` (float seconds), `segmentTypeId` (52 = CUE-OUT, 53 = CUE-IN), `segmentEventId`, and ISO 8601 duration (`PT{n}S`)
-- Returns a sorted list of events by NPT timestamp
-
-**Injection** (`inject_elemental_markers`):
-- Walks each variant `.m3u8` file, accumulates segment boundaries and durations
-- For each ESAM event, finds the containing segment by time range
-- Inserts `#EXT-X-CUE-OUT:{duration}` before the segment, then `#EXT-X-CUE-OUT-CONT:{elapsed}/{duration}` before each subsequent segment until elapsed >= duration, then `#EXT-X-CUE-IN`
-- Duplicate insertion is prevented by a proximity check (`has_marker_near`) scanning ±3 lines
-- Segment type 53 inserts only `#EXT-X-CUE-IN` (no CUE-OUT-CONT chain)
-- Results are written back to the `.m3u8` file in place
-
-The MCC (Manifest Confirm Condition) XML is stored in the database for audit purposes but is not currently applied to playlists server-side; it is passed through to any downstream ad decision server.
-
-### input_validator.py
-
-Uses `ffprobe` to interrogate a URL or local file before starting a job:
-
-```bash
-ffprobe -v error -show_streams -show_format -of json <input>
-```
-
-Returns structured metadata: codec names, width, height, duration, bitrate, frame rate (as a `Fraction` to handle `30000/1001` style values), audio sample rate, and channel count. The result is surfaced to the UI via `POST /api/vod/probe` without starting a job.
-
-For HTTP/HTTPS inputs, a `HEAD` request is issued first to detect 403/404 before spending time on the ffprobe call. SSL certificate verification is disabled to handle self-signed or expired certificates on content delivery origins.
-
-### s3_uploader.py
-
-Two complementary upload mechanisms running in parallel:
-
-**Watchdog observer** (`S3UploadHandler extends FileSystemEventHandler`):
-- `on_created`: immediately uploads `.ts` segments
-- `on_modified`: waits 500 ms then uploads `.m3u8` playlists (FFmpeg rewrites them frequently)
-- `on_moved`: handles FFmpeg's write-to-temp-then-rename pattern
-
-**Periodic scanner** (background thread, 2-second interval):
-- Safety net for any files missed by the inotify event queue under high load
-- Tracks already-uploaded paths in a `set` to avoid redundant PUTs
-
-On job stop or natural completion, `upload_all_remaining_files` does a final glob sweep before the temp directory is deleted.
-
-All uploads go to `s3://{s3_bucket}/{s3_path}/` with the S3 key computed as `s3_path + relative_path_under_temp_dir`. The S3 client is `boto3.client('s3')` using the ambient AWS credential chain (instance profile, env vars, or `~/.aws/credentials`).
-
-CloudFront playback URLs are constructed as:
-```
-https://{s3_cloudfront_domain}/{s3_path}/{master_filename}.m3u8
-```
-
-### routes/vod_routes.py
-
-Blueprint prefix: `/api/vod`
-
-| Method | Path | Action |
-|---|---|---|
-| POST | `/validate-input` | Lightweight URL reachability check |
-| POST | `/probe` | Full ffprobe metadata extraction |
-| POST | `/start` | Create job record, launch FFmpeg subprocess |
-| POST | `/stop` | Send SIGTERM (then SIGKILL after 10 s) to process_pid |
-
-### routes/live_routes.py
-
-Blueprint prefix: `/api/live`
-
-| Method | Path | Action |
-|---|---|---|
-| POST | `/validate-input` | URL reachability check for stream sources |
-| POST | `/start` | Create job record, launch live FFmpeg subprocess |
-| POST | `/stop` | Terminate live FFmpeg process |
-
-### routes/common_routes.py
-
-Blueprint prefix: `/api`
-
-| Method | Path | Action |
-|---|---|---|
-| GET | `/jobs` | List all jobs (active + history), ordered by `created_at` desc |
-| GET | `/jobs/:job_id` | Single job detail including variants and clips |
-| GET | `/jobs/:job_id/logs` | Tail FFmpeg stderr log (last N lines) |
-| DELETE | `/jobs/:job_id` | Remove job record (does not stop running process) |
-| GET | `/templates` | Return video template definitions from config |
-| GET | `/status` | System health: active process count, DB connectivity |
+Logs: JSON lines on stdout (journald) outside `local`; per-channel FFmpeg logs in
+`TRANSCODER_LOG_DIR/<channel>.log`, the previous three runs kept as `.log.1–3`.
 
 ---
 
-## Frontend Architecture
+## Frontend Architecture (Signal Clarity)
 
-### Technology Stack
+The UI uses StreamLens's design system and stack — **React 18 + TypeScript + Tailwind**,
+**React Query** for server data, **React Router** for real URLs — so both tools look and behave
+the same. Light page ground and white cards; a fixed dark navigation rail; Samsung blue
+`#1428A0` for primary actions, TV Plus pink `#FF2D55` for stop/delete, violet for secondary
+emphasis and green for a clean result; Inter (One UI Sans / SamsungOne where installed) and
+JetBrains Mono only for machine values (URLs, ids, timestamps, logs).
 
-- **React 18** with functional components and hooks
-- **Vite** for bundling and dev server (proxies `/api` to `http://localhost:5001`)
-- **MUI v5** (Material-UI) for all UI components
-- **Axios** as the HTTP client (`src/api/transcoder.js`, base URL `http://localhost:5001`)
+| Part | Notes |
+|---|---|
+| `tailwind.config.js`, `theme/index.css`, `components/ui/index.tsx`, `ui/icons.tsx`, `layout/PageHeader.tsx` | **Verbatim copies from `rebuffer-analyzer/frontend`** — re-sync them from there rather than editing |
+| `theme/transcoder.css`, `ui/forms.tsx`, `Modal.tsx`, `CollapsibleCard.tsx` | Transcoder additions, built only from those tokens |
+| `layout/Sidebar.tsx` | StreamLens's rail with VOD, Live, Jobs; collapse arrow (232 ↔ 72 px, remembered, auto-collapsed under 1024 px); health pill from `/api/health` |
+| `pages/VodPage.tsx` | Four numbered collapsible cards: Input (URL check, clips, subtitles), Output, Video & audio, Ad signaling (ESAM) |
+| `pages/LivePage.tsx` | Input (with **Loop input**), Output (HLS/RTMP; server dir/S3/MediaPackage), Video & audio. Edit mode updates the same job and restarts it |
+| `pages/JobsPage.tsx` | Metric tiles, filters, table (VOD progress bar; live **In progress** + uptime), Details (Copy config), Logs (10 s refresh while running), Clone, Edit, Stop, Delete |
+| `components/VariantLadder.tsx` | Rendition ladder shared by VOD and Live; AV1 library/speed/container, only the libraries this server's FFmpeg has |
 
-### TranscoderPage.jsx
+Routes are `/transcoder/vod`, `/transcoder/live` and `/transcoder/jobs`. Pages stay mounted (a
+half-filled form survives a look at Jobs); server data is refetched whenever a page is
+navigated to and on window focus, and the Jobs list refreshes hourly or on demand.
 
-Top-level component. Renders a tab/toggle control to switch between VOD mode and LIVE mode. Shared state (job list, active job) is lifted here and passed down as props.
-
-### VOD Components
-
-**VODTranscoder.jsx** — container that composes the four VOD sub-sections and manages form state.
-
-**InputSection.jsx**
-- Input type selector: URL, local file path
-- URL text field with a "Validate" button (calls `POST /api/vod/validate-input`)
-- "Probe" button opens a metadata dialog (calls `POST /api/vod/probe`)
-- Clip editor: list of `{start_timecode, end_timecode}` pairs in `HH:MM:SS:FF` SMPTE format
-- Subtitle section: URL or file path input, language code selector (BCP-47, e.g. `en`, `es`)
-
-**OutputSection.jsx**
-- Output format toggle: HLS or MP4
-- Destination selector: S3, local path
-- S3 fields: bucket, path prefix, optional CloudFront domain
-- Segment length (seconds), HLS playlist type (`vod` / `event` / `live`), HLS flags, `hls_list_size`
-- Local path field when local destination is selected
-
-**VideoAudioConfig.jsx**
-- Template dropdown (populated from `GET /api/templates`)
-- Per-variant row editor: resolution (WxH), video codec (libx264/libx265), bitrate, framerate, GOP, reference frames, H.264/H.265 profile, level, audio codec, audio bitrate, sample rate
-- Add/remove variant rows
-
-**AdSignaling.jsx**
-- Toggle to enable ESAM
-- SCC XML textarea (Signal Conditioning Configuration — the primary signal placement document)
-- MCC XML textarea (Manifest Confirm Condition — audit/passthrough document)
-- Both are stored verbatim in `jobs.esam_scc_xml` and `jobs.esam_mcc_xml`
-
-### Live Components
-
-**LiveTranscoder.jsx** — container for live mode.
-
-**Live/InputSection.jsx**
-- Input protocol selector: RTMP, SRT, HLS, File
-- Source URL / path field
-- Connection validation
-
-**Live/OutputSection.jsx**
-- Output type: HLS or RTMP re-stream
-- Destination: S3, local, MediaPackage
-- MediaPackage fields: ingest URL, username, password
-- RTMP output URL field
-- Segment and playlist configuration
-
-**Live/VideoAudioConfig.jsx** — same per-variant editor as VOD, without the ESAM section.
-
-### Shared Components
-
-**JobsTable.jsx** — MUI `DataGrid` or custom table showing all jobs. Columns: job name, type (VOD/LIVE), status (badge), input URL, output destination, playback URL, started_at, actions (view detail, delete, stop).
-
-**JobDetailModal.jsx** — drawer/modal showing full job record: all metadata fields, variant table, clip list, ESAM settings, and a scrollable log tail auto-refreshing every 5 seconds via `GET /api/jobs/:job_id/logs`.
-
-### theme/theme.js
-
-MUI theme configuration. Dark mode with a blue primary accent matching typical broadcast/OTT tool aesthetics.
+Screenshots: [`docs/screenshots/`](docs/screenshots/).
 
 ---
 
 ## Database Schema
 
-MySQL database `transcoder_db` at `localhost:3306` (user `root`, password `Piyush@23`).
+MySQL 8 (RDS in deployed environments), database `transcoder`, accessed by the least-privilege user in `backend/.env`. The schema is owned by Alembic (`transcoder/backend/alembic/`); the tables below are the models in `database.py`. sqlite is supported for tests and laptops.
 
 ### jobs
 
@@ -419,7 +304,7 @@ Input clipping segments, processed in order. FK to `jobs.id`.
 
 ## API Reference
 
-All endpoints are prefixed at `http://localhost:5001`. The frontend Axios client (`src/api/transcoder.js`) sets this as `baseURL`.
+The backend serves these under `/api`. Through nginx they are published under the base path: `https://<host>/transcoder/api/...` (e.g. `/transcoder/api/jobs`). The frontend's typed client (`src/api/client.ts`) uses the page's own base, so it needs no configured URL.
 
 ### VOD Endpoints
 
@@ -581,6 +466,41 @@ Returns the video template definitions from the backend configuration. Used to p
   "db": "connected"
 }
 ```
+
+#### POST /api/live/update
+
+Updates an **existing** live channel in place (same `channel_id`; never a new job): stops it if
+running, overwrites the job row and its renditions, then restarts or starts it. Body: the same
+fields as `/api/live/start` plus `channel_id`, and optionally `auto_start: false` to save only.
+A blank `mediapackage_password` keeps the stored one.
+
+#### GET /api/health
+
+Database, schema revision, ffmpeg/ffprobe, available AV1 encoders, free disk, running counts
+and limits. Always 200 while the process answers; `status` is `ok` or `degraded` and
+`degraded` names what is wrong. Published as `/transcoder/health`.
+
+#### GET /api/metrics
+
+Prometheus text: `transcoder_up`, `transcoder_vod_jobs_running`,
+`transcoder_live_channels_running`, `transcoder_live_loop_restarts`,
+`transcoder_work_disk_free_bytes`, `transcoder_database_up`, `transcoder_jobs{type,status}`.
+nginx refuses it when the request came through the ALB.
+
+#### GET /api/av1-encoders
+
+`{"all": [...], "available": [...], "default": "libsvtav1"}` — which AV1 libraries this
+server's FFmpeg was built with; the UI offers only those.
+
+#### Errors that protect the host
+
+| Status | When |
+|---|---|
+| 400 | Input/subtitle URL resolves to a private, link-local or metadata address (outside local); a LOCAL output path outside `TRANSCODER_OUTPUT_ROOT`; S3 without any bucket; an AV1 library this FFmpeg lacks |
+| 429 | `MAX_VOD_JOBS` / `MAX_LIVE_CHANNELS` already running |
+| 507 | Less than `MIN_FREE_DISK_GB` free on the work volume |
+
+Job responses never contain the MediaPackage password; they carry `mediapackage_password_set`.
 
 ---
 
@@ -938,7 +858,7 @@ ladder replacement, running vs stopped paths).
 
 **Single FFmpeg process for multi-bitrate encode**: Using `filter_complex` with `split`/`asplit` decodes the input once and encodes all renditions in a single pass. This minimises disk I/O and is more efficient than running a separate FFmpeg per rendition, at the cost of higher peak CPU usage.
 
-**Process PID tracking over subprocess handles**: The Flask backend stores the OS PID in the database rather than holding a subprocess handle in memory. This means the stop endpoint works correctly even after a backend restart, as long as the FFmpeg process is still running.
+**One process owns its jobs**: running jobs are held in the backend process that started them (one gunicorn worker, many threads), and the OS PID of each live FFmpeg is recorded in `jobs.process_pid`. After a restart, `lifecycle.py` reconciles the database: interrupted VOD jobs fail with a reason, live channels resume under the same job id, and a stale FFmpeg is stopped by its recorded PID.
 
 **ffconcat for clipping instead of trim filter**: Using an `ffconcat` manifest with `inpoint`/`outpoint` is faster than the `trim` filter because FFmpeg can seek directly to the inpoint without decoding from the beginning. The trade-off is that the first keyframe before the inpoint may be included (non-key-frame seeks may cause a brief visual artifact).
 
@@ -948,9 +868,9 @@ ladder replacement, running vs stopped paths).
 
 **Subtitle playlist as a separate FFmpeg pass**: FFmpeg's HLS muxer does not support mixing subtitle streams into the same multi-variant output when using `var_stream_map`. Running subtitles as a separate pass with the `segment` muxer (not the `hls` muxer) gives full control over segment timing and ensures the subtitle playlist type is set to `vod`.
 
-**Pydantic v2 for request validation**: Request bodies are validated by Pydantic models before any processing begins. Validation errors return HTTP 400 with a structured error list. This prevents malformed requests from reaching FFmpeg command construction.
+**Validation before FFmpeg**: start requests are checked in the routes and in `safety.py` (required fields, AV1 availability, URL guard, output confinement, S3 bucket, capacity, disk) before any FFmpeg command is built; each refusal is a plain-language 4xx.
 
-**Flask-CORS allowing all origins**: The development setup allows all origins. For production, restrict to the actual frontend domain.
+**CORS from the environment table**: each environment allows only its own origin (local also allows the Vite dev server). The browser normally calls the API on the same origin through nginx, so CORS only matters in development.
 
 **MySQL `pool_recycle=3600`**: MySQL closes idle connections after `wait_timeout` (default 8 hours), but under low traffic the pool can idle long enough to hit this. The 1-hour recycle ensures connections are periodically refreshed.
 

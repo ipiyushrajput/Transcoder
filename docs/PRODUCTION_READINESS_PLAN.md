@@ -1,5 +1,10 @@
 # Transcoder → production on EC2 behind ALB, with the StreamLens (Signal Clarity) UI
 
+> **Status: all six phases are implemented** on branch `claude/transcoder-vod-live-platform-Osi7h`
+> (one commit per phase). Operator guide: [`PRODUCTION_DEPLOYMENT.md`](PRODUCTION_DEPLOYMENT.md);
+> infra request: [`INFRA_REQUEST.md`](INFRA_REQUEST.md).
+
+
 ## Context
 The Transcoder (Flask + React/MUI, FFmpeg) runs today only as a dev setup: Flask's dev server on :5001, a frontend hard-wired to `http://localhost:5001`, a DB password defaulted in code, `CORS *`, no deploy scripts, no env model, and a dark MUI UI that looks nothing like our other tool. It must ship like Rebuffer-Analyzer (StreamLens): one EC2 per environment behind the shared ALB, under `/transcoder/` on `https://tvplus-self-serve-<env>.samsungcloud.tv`, configured only from a git-ignored `.env` — and it must **look and behave like StreamLens**: light Signal Clarity design, collapsible dark navigation rail with VOD / Live / Jobs, the same buttons, chips, cards and type.
 

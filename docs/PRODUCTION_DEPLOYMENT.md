@@ -1,0 +1,184 @@
+# Inhouse Transcoder — production deployment
+
+How to install, upgrade, operate and verify the Transcoder in **dev**, **stg** and **prd**. What
+infra provisions first (EC2, ALB rule, security groups, RDS, S3, IAM, CloudFront) is in
+[`INFRA_REQUEST.md`](INFRA_REQUEST.md).
+
+## 1. Architecture
+
+```
+Browser ─HTTPS 443─▶ ALB ─HTTP 8090─▶ EC2 ─ nginx ──127.0.0.1:8020──▶ gunicorn (Flask, 1 worker × 16 threads)
+                     (rule /transcoder,          │                       │
+                      /transcoder/*)             │                       ├─ FFmpeg processes (one per job / channel)
+                                                 │                       ├─ TCP 3306 ─▶ RDS MySQL (database "transcoder")
+                                                 └─ /transcoder/ (static) ├─ HTTPS ─▶ S3 (output), MediaPackage
+                                                                         └─ HTTP(S) / RTMP 1935 / SRT ─▶ input sources
+Players ─HTTPS─▶ CloudFront ─▶ S3
+```
+
+- One instance per environment runs nginx and the backend together.
+- nginx serves the UI at `/transcoder/` and forwards `/transcoder/api/*` to the backend's
+  `/api/*`, stripping the prefix.
+- The backend binds to loopback only.
+- Running jobs belong to the backend process. On a restart, live channels resume under the same
+  job ids and interrupted VOD jobs are marked failed (`backend/lifecycle.py`).
+
+| Path on the instance | What |
+|---|---|
+| `/opt/transcoder/backend` | Code and virtualenv (root-owned). `.env` here (640 `root:transcoder`) |
+| `/opt/transcoder/www/transcoder/` | Built UI |
+| `/var/lib/transcoder/work` | Encode work files (cleared at startup) |
+| `/var/lib/transcoder/output` | LOCAL destination root (`TRANSCODER_OUTPUT_ROOT`) |
+| `/var/lib/transcoder/logs` | Per-channel FFmpeg logs (`<channel>.log`, `.log.1–3`, logrotate) |
+| `/etc/systemd/system/transcoder-backend.service` | The service |
+| `/etc/nginx/conf.d/transcoder.conf`, `/etc/nginx/snippets/transcoder.conf` | nginx site (:8090) and locations |
+
+## 2. Configuration — `backend/.env` per environment
+
+Every value is in [`transcoder/backend/.env.example`](../transcoder/backend/.env.example).
+Nothing secret is in git. Deliver the file to the instance over a secure channel. The
+minimum for a deployed environment:
+
+```ini
+TRANSCODER_ENV=dev                      # dev | stg | prd
+TRANSCODER_HOST=127.0.0.1
+TRANSCODER_PORT=8020
+TRANSCODER_BASE_PATH=/transcoder
+
+DB_ENGINE=mysql
+DB_HOST=transcoder-dev.xxxx.rds.amazonaws.com
+DB_PORT=3306
+DB_USER=transcoder
+DB_PASSWORD=<from Secrets Manager>
+DB_NAME=transcoder
+
+TRANSCODER_DATA_DIR=/var/lib/transcoder
+TRANSCODER_WORK_DIR=/var/lib/transcoder/work
+TRANSCODER_LOG_DIR=/var/lib/transcoder/logs
+TRANSCODER_OUTPUT_ROOT=/var/lib/transcoder/output
+
+S3_BUCKET=tvplus-transcoder-dev-<account>
+S3_PREFIX=dev
+S3_REGION=us-west-2
+CLOUDFRONT_DOMAIN=https://dxxxxxxxx.cloudfront.net
+
+MAX_VOD_JOBS=4                          # size to the instance's vCPUs
+MAX_LIVE_CHANNELS=10
+```
+
+`install.sh` writes everything except the database, S3 and environment values; it refuses to
+start the service until those are filled in. The following are on by default only for `local`,
+so a deployed environment needs nothing set for them:
+- refusal of private, link-local and metadata input URLs;
+- refusal of plain file inputs;
+- confinement of LOCAL output to `TRANSCODER_OUTPUT_ROOT`.
+
+stg/prd host names are assumptions until infra confirms them. If they differ, set
+`TRANSCODER_PUBLIC_ORIGIN` and `TRANSCODER_CORS_ORIGINS` instead of changing code.
+
+## 3. First install (per instance)
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+sudo git clone https://github.com/ipiyushrajput/Transcoder.git /srv/transcoder
+cd /srv/transcoder
+sudo deploy/prereqs-ubuntu.sh          # Python 3.12+, Node 22, nginx, FFmpeg (+ encoder check), mysql-client
+sudo install -d -m 755 /opt/transcoder/backend
+sudo install -m 600 /path/to/dev.env /opt/transcoder/backend/.env   # install.sh sets 640 root:transcoder
+sudo deploy/install.sh                 # venv, migrations, systemd unit, frontend build, nginx site
+```
+
+`install.sh` performs these steps:
+1. Checks the ports (8020, 8090) and the prerequisites.
+2. Creates the system user `transcoder`.
+3. Copies the backend to `/opt/transcoder/backend` and installs its requirements in a venv.
+4. Runs `python -m migrations upgrade` as `transcoder`.
+5. Installs and starts `transcoder-backend` and the logrotate rule.
+6. Builds the UI for `/transcoder/`, renders the nginx locations, runs `nginx -t` and reloads.
+7. Prints the backend's and the site's health.
+
+**Inside an existing site that already owns `/`** (instead of the :8090 site):
+
+```bash
+sudo deploy/install.sh --snippet-only
+# then, inside that site's server { } block:
+#     include /etc/nginx/snippets/transcoder.conf;
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+## 4. Upgrading
+
+```bash
+cd /srv/transcoder && sudo git pull && sudo deploy/install.sh
+```
+
+On an upgrade, `install.sh` keeps `.env`, the data directory and the database. It replaces the
+code and the bundle, applies new migrations, and restarts the service. Running live channels
+come back under the same job ids within seconds, and any VOD job that was mid-encode is marked
+failed so it can be re-run (Clone).
+
+To check the schema without changing anything:
+
+```bash
+cd /opt/transcoder/backend && sudo -u transcoder .venv/bin/python -m migrations status
+```
+
+## 5. Operating
+
+| Area | How |
+|---|---|
+| Service | `sudo systemctl status\|restart transcoder-backend` · restart after editing `.env` |
+| API log | `journalctl -u transcoder-backend -f` (JSON lines; shipped by the CloudWatch agent) |
+| Channel logs | `/var/lib/transcoder/logs/<channel>.log` — also in the UI (Jobs → Logs). Previous runs: `.log.1–3`. Rotated daily / at 100 MB, kept `LOG_RETENTION_DAYS` |
+| nginx logs | `/var/log/nginx/transcoder-access.log`, `transcoder-error.log` |
+| Health | `curl -s http://127.0.0.1:8020/api/health \| python3 -m json.tool` — database, schema, ffmpeg, AV1 encoders, disk, running jobs |
+| Metrics | `curl -s http://127.0.0.1:8090/transcoder/api/metrics` from the monitoring network (refused through the ALB) |
+| Capacity | `MAX_VOD_JOBS` / `MAX_LIVE_CHANNELS` (429 beyond them); starts refused below `MIN_FREE_DISK_GB` free (507) |
+| AV1 | The UI offers only the libraries this FFmpeg has (`/api/av1-encoders`). Ubuntu 24.04's ffmpeg has all three |
+| Backups | RDS automated backups + PITR. LOCAL outputs under `/var/lib/transcoder/output` are not backed up — use the S3 destination for anything to keep |
+| Secrets | `.env` only (640 `root:transcoder`). Rotate the DB password in Secrets Manager → `.env` → `systemctl restart` |
+
+Alert on any of these:
+- `/transcoder/health` not 200, or `status` = `degraded`;
+- `transcoder_database_up` = 0;
+- `transcoder_work_disk_free_bytes` < 20 % of the volume;
+- `transcoder_jobs{status="FAILED"}` rising;
+- an unhealthy ALB target;
+- RDS CPU or connections high.
+
+### Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `/transcoder/health` says `schema` degraded | Code is ahead of the database: `sudo -u transcoder .venv/bin/python -m migrations upgrade` (or re-run `install.sh`) |
+| `database` degraded | `DB_*` in `.env`, the RDS security group (3306 from this instance), or RDS itself |
+| An AV1 library missing in the UI | This FFmpeg lacks it (`ffmpeg -hide_banner -encoders \| grep av1`); use Ubuntu 24.04's ffmpeg or point `FFMPEG_PATH` at a build that has it |
+| "resolves to a private or internal address" | The input is on a VPC host. Intended outside local; allow with `INPUT_ALLOW_PRIVATE_HOSTS=true` only if that host is trusted |
+| "Local output must be inside …" | LOCAL paths are relative to `TRANSCODER_OUTPUT_ROOT` — give `news/channel-1`, not an absolute path elsewhere |
+| 507 on start | Free space on `/var/lib/transcoder` (old LOCAL outputs, or grow the volume) |
+| `/transcoder` 404 from the ALB | The listener rule needs both `/transcoder` and `/transcoder/*` |
+
+## 6. Verifying an environment
+
+| Check | Expected |
+|---|---|
+| `curl -s https://<host>/transcoder/healthz` | `ok` |
+| `curl -s https://<host>/transcoder/health` | `"status": "ok"`, `"env": "<env>"`, `"degraded": []`, AV1 available lists the libraries |
+| `curl -sI https://<host>/transcoder` | `301` → `/transcoder/` |
+| `https://<host>/transcoder/` in a browser | Redirects to `/transcoder/jobs`: the light Signal Clarity UI with the rail; the rail pill reads "<env> · healthy" |
+| `curl -s https://<host>/transcoder/api/metrics` | `403` (refused through the ALB) |
+| Start a short VOD job, S3 destination | Completes; playlist and segments under `s3://<bucket>/<S3_PREFIX>/<path>/`; the playback URL plays through CloudFront |
+| Start a live channel from an HLS VOD playlist with Loop input on | "In progress" with uptime and a Loop chip; keeps producing segments past the source's end |
+| Edit that channel and save | Same job id in Jobs, no second row; the channel restarts with the new settings |
+| `sudo systemctl restart transcoder-backend` while it runs | The channel is back as "In progress" under the same id; one FFmpeg for it (`pgrep -a ffmpeg`) |
+| Try an input of `http://169.254.169.254/` | Refused: "this address is not allowed" |
+
+## 7. Removing
+
+```bash
+sudo systemctl disable --now transcoder-backend
+sudo rm -f /etc/systemd/system/transcoder-backend.service /etc/nginx/conf.d/transcoder.conf \
+  /etc/nginx/snippets/transcoder.conf /etc/logrotate.d/transcoder
+sudo nginx -t && sudo systemctl reload nginx
+sudo rm -rf /opt/transcoder        # keeps /var/lib/transcoder and the database
+```

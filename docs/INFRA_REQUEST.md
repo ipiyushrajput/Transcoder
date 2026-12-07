@@ -8,9 +8,11 @@ The Transcoder is a Python (Flask, served by gunicorn) backend plus a static Rea
 served by nginx, under **`/transcoder/`**. It runs FFmpeg to produce HLS (VOD and live) and
 writes the output to S3, which players read through CloudFront.
 
-> Status: the application changes this request depends on (base path, `.env`, gunicorn,
-> systemd unit, nginx template, health endpoints) are being implemented now. The ports, paths
-> and resources below are final and can be provisioned in parallel.
+> Status: the application side is ready — base path, `.env` configuration, gunicorn, systemd
+> unit, nginx locations, health and metrics endpoints, and `deploy/install.sh` are in the
+> repository and were tested end to end on Ubuntu 24.04 with MySQL 8 and nginx. How the team
+> installs and verifies an environment once this is provisioned:
+> [`PRODUCTION_DEPLOYMENT.md`](PRODUCTION_DEPLOYMENT.md).
 
 ---
 
@@ -86,10 +88,10 @@ continuously), so the instance is sized for encoding, not for web traffic.
 | OS | Ubuntu 24.04 LTS, x86-64 | same |
 | Root disk | 50 GB gp3 | 50 GB gp3 |
 | Data disk | **300 GB gp3** mounted at `/var/lib/transcoder` (encode work files, live segments before upload, per-channel logs) | **500 GB gp3**, 6000 IOPS / 250 MB/s |
-| Metadata | **IMDSv2 required** | same |
+| Metadata | **IMDSv2 required**, hop limit 1 (the backend also refuses jobs whose input URL points at the metadata service) | same |
 | IAM | Instance profile from §5 | same |
 | Time | Amazon Time Sync | same |
-| Packages | Python 3.12, Node 22 (build only), nginx, **FFmpeg with libx264, libx265, libsvtav1, libaom, librav1e**, mysql-client — installed by `deploy/prereqs-ubuntu.sh` | same |
+| Packages | Python 3.12, Node 22 (build only), nginx, FFmpeg, mysql-client — installed by `deploy/prereqs-ubuntu.sh`. Ubuntu 24.04's own `ffmpeg` (6.1) already includes libx264, libx265 and all three AV1 encoders (libsvtav1, libaom-av1, librav1e); no custom build | same |
 
 A single instance per environment is intentional for now: running jobs and live channels are
 owned by the backend process that started them. Multiple instances behind the ALB need a job
@@ -106,7 +108,7 @@ ownership layer that is planned as a later phase.
 | Idle timeout | Default **60 s** is enough (no WebSockets; every API call returns quickly — encodes run in the background) |
 | Stickiness | Not needed (one instance) |
 | Access | Office / VPN CIDRs only, via SG or WAF IP allowlist, until the app login lands |
-| Extra rule | Deny `/transcoder/api/metrics` from outside the monitoring network |
+| Extra rule | Deny `/transcoder/api/metrics` from outside the monitoring network (nginx also refuses it for any request that came through the ALB; monitoring scrapes the instance on :8090 directly) |
 
 ## 3. Database — MySQL 8.0 (RDS), one per environment
 
