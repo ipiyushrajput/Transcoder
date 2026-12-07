@@ -1,15 +1,12 @@
+# Runtime dependencies of the Transcoder backend (Python 3.12).
 flask==3.0.3
 flask-cors==4.0.1
-pydantic==2.10.4
+gunicorn==23.0.0
+sqlalchemy==2.0.31
+pymysql==1.1.1
+cryptography==43.0.3      # pymysql: MySQL 8 caching_sha2_password authentication
+python-dotenv==1.0.1
+requests==2.32.3
 boto3==1.34.131
 botocore==1.34.131
 watchdog==4.0.1
-requests==2.32.3
-pymysql==1.1.1
-sqlalchemy==2.0.31
-flask-sqlalchemy==3.1.1
-python-dotenv==1.0.1
-lxml==5.2.2
-
-# Test-only (run: cd transcoder/backend && pytest)
-pytest==8.3.3

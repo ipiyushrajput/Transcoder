@@ -1,9 +1,13 @@
 import axios from 'axios'
 
-const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5001'
+// The API lives below the page's own base path (`/transcoder/api` by default), on the same
+// origin: nginx in production and the Vite proxy in development forward it to the backend.
+// VITE_API_BASE overrides it (e.g. a backend on another host during development).
+const BASE_PATH = import.meta.env.BASE_URL.replace(/\/+$/, '')
+const API_ORIGIN = import.meta.env.VITE_API_BASE || BASE_PATH
 
 const api = axios.create({
-  baseURL: BASE_URL,
+  baseURL: API_ORIGIN,
   headers: { 'Content-Type': 'application/json' },
   timeout: 30000,
 })

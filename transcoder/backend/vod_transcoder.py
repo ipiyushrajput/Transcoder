@@ -38,7 +38,7 @@ _executor = ThreadPoolExecutor(max_workers=4)
 _job_log_paths = {}  # job_id -> log_path (survives job cleanup for log retrieval)
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-_LOGS_DIR = os.path.join(_BACKEND_DIR, "logs")
+_LOGS_DIR = str(get_settings().log_dir)
 os.makedirs(_LOGS_DIR, exist_ok=True)
 
 

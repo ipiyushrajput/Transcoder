@@ -29,7 +29,7 @@ _MAX_CONSECUTIVE_FAST_RESTARTS = 5
 _RESTART_BACKOFF_SECONDS = 2.0
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-_LOGS_DIR = os.path.join(_BACKEND_DIR, "logs")
+_LOGS_DIR = str(get_settings().log_dir)
 os.makedirs(_LOGS_DIR, exist_ok=True)
 
 

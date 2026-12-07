@@ -1,31 +1,37 @@
-import os
+"""Flask application factory.
+
+In production gunicorn serves `wsgi:app` on 127.0.0.1:TRANSCODER_PORT behind nginx, which
+publishes it under TRANSCODER_BASE_PATH (/transcoder/api/* -> /api/*). `python app.py`
+runs the same app with Flask's development server for local work only.
+"""
 import logging
-from logging.handlers import RotatingFileHandler
+
 from flask import Flask, jsonify
 from flask_cors import CORS
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+from config import get_settings
 from database import init_db
+from logging_setup import configure_logging
 
-def create_app():
+
+def create_app(settings=None, init_database: bool = True) -> Flask:
+    s = settings or get_settings()
+    configure_logging(s)
+
     app = Flask(__name__)
-    CORS(app, resources={r"/api/*": {"origins": "*"}})
+    # nginx sits in front: trust exactly one hop of X-Forwarded-For/Proto/Host/Prefix so
+    # request.remote_addr and generated URLs reflect the browser, not nginx.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+    app.config["TRANSCODER_SETTINGS"] = s
 
-    # Logging setup
-    os.makedirs("logs", exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[
-            RotatingFileHandler("logs/transcoder.log", maxBytes=50 * 1024 * 1024, backupCount=10),
-            logging.StreamHandler(),
-        ],
-    )
+    # The browser normally reaches the API on the same origin through nginx, so CORS only
+    # matters for the Vite dev server and for direct calls. Never "*".
+    CORS(app, resources={r"/api/*": {"origins": list(s.cors_origins)}})
 
-    # Initialize database
-    db_ok = init_db()
-    if not db_ok:
+    if init_database and not init_db(s):
         logging.warning("Database unavailable — running without persistence")
 
-    # Register blueprints
     from routes.vod_routes import vod_bp
     from routes.live_routes import live_bp
     from routes.common_routes import common_bp
@@ -35,8 +41,9 @@ def create_app():
     app.register_blueprint(common_bp)
 
     @app.route("/health", methods=["GET"])
-    def health():
-        return jsonify({"status": "ok", "service": "transcoder-api"}), 200
+    def liveness():
+        # Process liveness only.
+        return jsonify({"status": "ok", "service": "transcoder-api", "env": s.env}), 200
 
     @app.errorhandler(404)
     def not_found(e):
@@ -46,10 +53,12 @@ def create_app():
     def server_error(e):
         return jsonify({"error": "Internal server error"}), 500
 
+    logging.info(f"Transcoder API ready: env={s.env} base_path={s.base_path or '/'} "
+                 f"origin={s.public_origin}")
     return app
 
 
 if __name__ == "__main__":
-    app = create_app()
-    port = int(os.getenv("PORT", 5001))
-    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
+    # Local development only. Deployed environments run gunicorn (see deploy/).
+    _s = get_settings()
+    create_app(_s).run(host=_s.host, port=_s.port, debug=False, threaded=True)
