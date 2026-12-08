@@ -34,10 +34,12 @@ import {
   IconRefresh,
   IconStop,
   IconTrash,
+  IconUpload,
 } from '../components/ui/icons'
 import { formatBitrate, formatDateTime, parseServerTime, secsToHMS, shortId } from '../lib/format'
 import { buildCopyConfig, buildLivePrefill, buildVodPrefill } from '../lib/prefill'
-import { STATUS_CHIP, STATUSES, statusLabel } from '../lib/status'
+import { STATUS_CHIP, STATUSES, stageLabel, statusLabel } from '../lib/status'
+import { describeFps, describeGop, describeResolution } from '../lib/variant'
 
 const PER_PAGE = 15
 const HOUR = 3_600_000
@@ -107,9 +109,12 @@ export function JobsPage({
   }
 
   const stop = (job: Job) => {
-    if (!window.confirm(`Stop ${job.type === 'LIVE' ? 'live channel' : 'VOD job'} “${job.name}”?`)) return
+    const what = job.type === 'LIVE' ? 'Stop live channel' : job.status === 'PENDING' ? 'Remove queued VOD job' : 'Cancel VOD job'
+    if (!window.confirm(`${what} “${job.name}”?`)) return
     void run(job, 'Stopping', () => (job.type === 'VOD' ? api.stopVod(job.job_id) : api.stopLive(job.job_id)))
   }
+  const retryUpload = (job: Job) =>
+    void run(job, 'Retrying the upload of', () => api.retryUpload(job.job_id))
   const remove = (job: Job) => {
     if (!window.confirm(`Delete “${job.name}”? This cannot be undone.`)) return
     void run(job, 'Deleting', () => api.deleteJob(job.job_id))
@@ -157,7 +162,9 @@ export function JobsPage({
       <PageBody>
         <MetricRow>
           <MetricTile label="VOD encoding" tone="blue" value={running?.vod_running ?? '—'}
-            note={health.data ? `of ${health.data.limits.max_vod_jobs} allowed` : undefined} />
+            note={health.data
+              ? `of ${health.data.limits.max_vod_jobs} allowed${running?.vod_queued ? ` · ${running.vod_queued} queued` : ''}`
+              : undefined} />
           <MetricTile label="Live on air" tone="clean" value={running?.live_running ?? '—'}
             note={health.data ? `of ${health.data.limits.max_live_channels} allowed` : undefined} />
           <MetricTile label="Completed" value={completed.data?.total ?? '—'} />
@@ -242,6 +249,7 @@ export function JobsPage({
                           onEdit={() => edit(job)}
                           onStop={() => stop(job)}
                           onDelete={() => remove(job)}
+                          onRetryUpload={() => retryUpload(job)}
                         />
                       </td>
                     </tr>
@@ -289,13 +297,16 @@ export function ProgressCell({ job, now = Date.now() }: { job: Job; now?: number
       )
     }
     const pct = typeof job.progress_pct === 'number' ? job.progress_pct : 0
-    return <ProgressBar value={pct / 100} label={`${pct}% · encoding`} />
+    return <ProgressBar value={pct / 100} label={`${pct}% · ${stageLabel(job.stage) || 'encoding'}`} />
   }
-  if (job.status === 'PENDING') return <span className="text-small text-ink-muted">Waiting to start</span>
+  if (job.status === 'PENDING') return <span className="text-small text-ink-muted">Queued — waiting for a worker</span>
   const done = parseServerTime(job.completed_at)
   if (!done) return <span className="text-small text-ink-faint">—</span>
   return (
     <div>
+      {job.status === 'FAILED' && job.error_stage && (
+        <p className="text-micro text-pink-600">Failed while {stageLabel(job.error_stage)}</p>
+      )}
       <p className="font-mono text-micro text-ink-soft"><DateTimeCell value={job.completed_at} /></p>
       {started && (
         <p className="text-micro text-ink-muted">
@@ -338,7 +349,7 @@ function IconAction({
 }
 
 function RowActions({
-  job, busy, onDetails, onLogs, onClone, onEdit, onStop, onDelete,
+  job, busy, onDetails, onLogs, onClone, onEdit, onStop, onDelete, onRetryUpload,
 }: {
   job: Job
   busy: boolean
@@ -348,8 +359,9 @@ function RowActions({
   onEdit: () => void
   onStop: () => void
   onDelete: () => void
+  onRetryUpload: () => void
 }) {
-  const running = job.status === 'RUNNING'
+  const running = job.status === 'RUNNING' || (job.type === 'VOD' && job.status === 'PENDING')
   return (
     <div className="flex justify-end gap-0.5">
       <IconAction title="Details" onClick={onDetails}><IconInfo size={16} /></IconAction>
@@ -358,8 +370,11 @@ function RowActions({
       {job.type === 'LIVE' && (
         <IconAction title="Edit this channel" onClick={onEdit} disabled={busy}><IconEdit size={16} /></IconAction>
       )}
+      {job.upload_retryable && (
+        <IconAction title="Retry the S3 upload (no re-encode)" onClick={onRetryUpload} disabled={busy}><IconUpload size={16} /></IconAction>
+      )}
       {running ? (
-        <IconAction title="Stop" tone="pink" onClick={onStop} disabled={busy}><IconStop size={16} /></IconAction>
+        <IconAction title={job.type === 'VOD' ? 'Cancel' : 'Stop'} tone="pink" onClick={onStop} disabled={busy}><IconStop size={16} /></IconAction>
       ) : (
         <IconAction title="Delete" tone="pink" onClick={onDelete} disabled={busy}><IconTrash size={16} /></IconAction>
       )}
@@ -424,6 +439,9 @@ function JobDetailBody({ job }: { job: JobDetail }) {
       )}
       <Section title="Job">
         <Row label="Type" value={job.type} />
+        {job.type === 'VOD' && <Row label="Stage" value={job.stage ? stageLabel(job.stage) : null} />}
+        {job.error_stage && <Row label="Failed while" value={stageLabel(job.error_stage)} />}
+        {job.upload_retryable && <Row label="Upload" value="The package is kept on the server — use Retry upload in the Jobs list." />}
         <Row label="Created" value={formatDateTime(job.created_at)} mono />
         <Row label="Started" value={formatDateTime(job.started_at)} mono />
         <Row label="Finished" value={job.completed_at ? formatDateTime(job.completed_at) : null} mono />
@@ -459,27 +477,69 @@ function JobDetailBody({ job }: { job: JobDetail }) {
         <Row label="HLS flags" value={job.hls_flags} mono />
         <Row label="Encoder preset" value={job.preset} />
       </Section>
+      {job.options && Object.keys(job.options).length > 0 && (
+        <Section title="Picture & sound">
+          <Row label="Deinterlace" value={job.options.deinterlace} />
+          <Row label="Aspect handling" value={job.options.aspect_mode} />
+          <Row label="Output aspect" value={job.options.output_aspect} />
+          <Row label="Colour tags" value={job.options.color} />
+          <Row label="Audio sample rate" value={job.options.audio_sample_rate} />
+          <Row label="Audio channels" value={job.options.audio_channels} />
+          {job.type === 'VOD' && (
+            <>
+              <Row label="Loudness" value={job.options.loudnorm_enabled
+                ? `EBU R128 · I ${job.options.loudnorm_i ?? -23} · LRA ${job.options.loudnorm_lra ?? 7} · TP ${job.options.loudnorm_tp ?? -2}`
+                : 'Not normalised'} />
+              <Row label="Thumbnails" value={job.options.thumbnails_enabled ? 'Every 10 s' : null} />
+              <Row label="SCTE-35 PID" value={job.options.scte35_pid_in_pmt === false ? 'Not declared' : (job.options.scte35_pid || '0x1F4')} mono />
+            </>
+          )}
+        </Section>
+      )}
       {job.variants?.length > 0 && (
         <section className="border-t border-surface-line pt-3">
           <h3 className="mb-2 text-card text-ink">Renditions ({job.variants.length})</h3>
           <div className="overflow-x-auto rounded-tile border border-surface-line">
             <table className="table">
               <thead>
-                <tr><th>Resolution</th><th>Codec</th><th className="text-right">Bitrate</th><th>FPS</th><th>GOP</th><th>Profile</th><th>Audio</th></tr>
+                <tr><th>Resolution</th><th>Codec</th><th className="text-right">Rate</th><th>FPS</th><th>GOP</th><th>Profile</th><th>Audio</th></tr>
               </thead>
               <tbody>
                 {job.variants.map((v, i) => (
                   <tr key={i}>
-                    <td className="font-mono text-small">{v.width}×{v.height}</td>
+                    <td className="font-mono text-small">{describeResolution(v)}</td>
                     <td className="text-small">
                       {v.video_codec}
                       {v.av1_preset != null && <span className="ml-1 font-mono text-micro text-ink-muted">p{v.av1_preset} · .{v.av1_segment_ext ?? 'm4s'}</span>}
                     </td>
-                    <td className="text-right font-mono text-small">{formatBitrate(v.video_bitrate)}</td>
-                    <td className="font-mono text-small">{v.framerate}</td>
-                    <td className="font-mono text-small">{v.gop}</td>
+                    <td className="text-right font-mono text-small">
+                      {v.rate_control === 'crf' ? `CRF ${v.crf} ≤ ${formatBitrate(v.maxrate || v.video_bitrate || 0)}` : formatBitrate(v.video_bitrate ?? 0)}
+                    </td>
+                    <td className="font-mono text-small">{describeFps(v.framerate)}</td>
+                    <td className="font-mono text-small">{describeGop(v.gop_seconds, job.segment_length ?? 6)}</td>
                     <td className="text-small">{v.profile ? `${v.profile} ${v.level ?? ''}` : '—'}</td>
-                    <td className="text-small">{v.audio_codec} · <span className="font-mono">{Math.round(v.audio_bitrate / 1000)}k · {v.sample_rate} Hz</span></td>
+                    <td className="text-small">{v.audio_codec} · <span className="font-mono">{Math.round(v.audio_bitrate / 1000)}k</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+      {job.resolved?.rungs && job.resolved.rungs.length > 0 && (
+        <section className="border-t border-surface-line pt-3">
+          <h3 className="mb-2 text-card text-ink">As encoded (follow-source values resolved)</h3>
+          <div className="overflow-x-auto rounded-tile border border-surface-line">
+            <table className="table">
+              <thead><tr><th>Rendition</th><th>Size</th><th>FPS</th><th>GOP</th><th>Pixel format</th></tr></thead>
+              <tbody>
+                {job.resolved.rungs.map((r) => (
+                  <tr key={r.name}>
+                    <td className="font-mono text-small">{r.name}</td>
+                    <td className="font-mono text-small">{r.width}×{r.height}</td>
+                    <td className="font-mono text-small">{r.fps}</td>
+                    <td className="font-mono text-small">{r.gop_frames} frames</td>
+                    <td className="font-mono text-small">{r.pix_fmt}</td>
                   </tr>
                 ))}
               </tbody>
@@ -501,9 +561,12 @@ function LogsModal({ job, jobs, onClose }: { job: Job | null; jobs: Job[]; onClo
   // Follow the job's live status from the list, so polling stops when it finishes.
   const current = job ? jobs.find((j) => j.job_id === job.job_id) ?? job : null
   const running = current?.status === 'RUNNING'
+  const [kind, setKind] = useState<'job' | 'ffmpeg' | 'error'>('job')
+  useEffect(() => setKind('job'), [job?.job_id])
+  const lines = kind === 'ffmpeg' ? 1000 : 300
   const logs = useQuery({
-    queryKey: ['logs', job?.job_id],
-    queryFn: () => api.getJobLogs(job!.job_id, 300),
+    queryKey: ['logs', job?.job_id, kind],
+    queryFn: () => api.getJobLogs(job!.job_id, lines, kind),
     enabled: !!job,
     refetchInterval: running ? 10_000 : false,
     refetchOnMount: 'always',
@@ -521,12 +584,22 @@ function LogsModal({ job, jobs, onClose }: { job: Job | null; jobs: Job[]; onClo
       subtitle={job ? <span className="font-mono">{job.job_id}</span> : undefined}
       status={current ? <span className={STATUS_CHIP[current.status]}>{statusLabel(current.status, current.type)}</span> : undefined}
       actions={
-        <button type="button" className="btn-ghost btn-sm" onClick={() => void logs.refetch()} disabled={logs.isFetching}>
-          <IconRefresh size={14} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          {current?.type === 'VOD' && (
+            <SegmentedControl
+              ariaLabel="Log"
+              value={kind}
+              options={[{ value: 'job', label: 'Job' }, { value: 'ffmpeg', label: 'FFmpeg' }, { value: 'error', label: 'Errors' }]}
+              onChange={(v) => setKind(v as 'job' | 'ffmpeg' | 'error')}
+            />
+          )}
+          <button type="button" className="btn-ghost btn-sm" onClick={() => void logs.refetch()} disabled={logs.isFetching}>
+            <IconRefresh size={14} />
+            Refresh
+          </button>
+        </div>
       }
-      footer={<p className="mr-auto text-micro text-ink-muted">{running ? 'Refreshing every 10 s' : 'Last 300 lines'}</p>}
+      footer={<p className="mr-auto text-micro text-ink-muted">{running ? 'Refreshing every 10 s' : `Last ${lines} lines`}</p>}
       onClose={onClose}
     >
       {logs.isLoading ? (

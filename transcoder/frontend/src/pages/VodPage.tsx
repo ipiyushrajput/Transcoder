@@ -9,27 +9,29 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
-import type { EsamForm, StartResult, Variant, VodInputForm, VodOutputForm, VodPrefill } from '../api/types'
+import type { EncodeOptions, EsamForm, SourceInfo, StartResult, Variant, VodExtras, VodInputForm, VodOutputForm, VodPrefill } from '../api/types'
+import { EncodingOptions } from '../components/EncodingOptions'
 import { CollapsibleCard } from '../components/CollapsibleCard'
 import { InputUrlField } from '../components/InputUrlField'
 import { PageBody, PageHeader } from '../components/layout/PageHeader'
 import { Modal } from '../components/Modal'
 import { VariantLadder } from '../components/VariantLadder'
 import { CopyButton, InlineAlert, SegmentedControl, Spinner } from '../components/ui'
-import { FieldGrid, NumberInput, SelectInput, SubSection, TextArea, TextInput, Toggle } from '../components/ui/forms'
+import { CheckboxField, FieldGrid, NumberInput, SelectInput, SubSection, TextArea, TextInput, Toggle } from '../components/ui/forms'
 import { IconPlay, IconPlus, IconRefresh, IconStop, IconTrash } from '../components/ui/icons'
 import {
+  DEFAULT_ENCODE_OPTIONS,
   DEFAULT_ESAM,
+  DEFAULT_VOD_EXTRAS,
   INPUT_PLACEHOLDERS,
   SUBTITLE_LANGUAGES,
   TIMECODE,
   VOD_DEFAULT_INPUT,
   VOD_DEFAULT_OUTPUT,
-  VOD_HLS_FLAGS,
-  VOD_HLS_PLAYLIST_TYPES,
   VOD_INPUT_TYPES,
   VOD_PRESETS,
 } from '../lib/prefill'
+import { sourceInfoFromProbe } from '../lib/variant'
 
 type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'esam' | 'segment_length', string>>
 
@@ -45,6 +47,9 @@ export function VodPage({
   const [output, setOutput] = useState<VodOutputForm>(VOD_DEFAULT_OUTPUT)
   const [variants, setVariants] = useState<Variant[]>([])
   const [esam, setEsam] = useState<EsamForm>(DEFAULT_ESAM)
+  const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
+  const [extras, setExtras] = useState<VodExtras>(DEFAULT_VOD_EXTRAS)
+  const [source, setSource] = useState<SourceInfo | null>(null)
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -57,6 +62,9 @@ export function VodPage({
     setOutput(prefill.data.output)
     setVariants(prefill.data.variants)
     setEsam(prefill.data.esam)
+    setOptions(prefill.data.options)
+    setExtras(prefill.data.extras)
+    setSource(null)
     setErrors({})
     setSubmitError('')
     setCloneNote(`Cloned from “${prefill.data.input.channel_name}”. Starting creates a new job.`)
@@ -67,6 +75,9 @@ export function VodPage({
     setOutput(VOD_DEFAULT_OUTPUT)
     setVariants([])
     setEsam(DEFAULT_ESAM)
+    setOptions(DEFAULT_ENCODE_OPTIONS)
+    setExtras(DEFAULT_VOD_EXTRAS)
+    setSource(null)
     setErrors({})
     setSubmitError('')
     setCloneNote('')
@@ -77,7 +88,7 @@ export function VodPage({
     if (!input.channel_name.trim()) e.channel_name = 'Channel name is required'
     if (!input.input_url.trim()) e.input_url = 'Input URL is required'
     if (variants.length === 0) e.variants = 'Add at least one rendition'
-    if (!(output.segment_length >= 1)) e.segment_length = 'At least 1 second'
+    if (!(output.segment_length >= 0.5 && output.segment_length <= 60)) e.segment_length = '0.5 to 60 seconds'
     if (esam.esam_enabled && !esam.esam_scc_xml.trim()) e.esam = 'SCC XML is required when ESAM is enabled'
     setErrors(e)
     return Object.keys(e).length === 0
@@ -93,6 +104,8 @@ export function VodPage({
         ...input,
         ...output,
         ...esam,
+        ...options,
+        ...extras,
         variants,
       })
       setStarted(result)
@@ -170,6 +183,7 @@ export function VodPage({
             placeholder={INPUT_PLACEHOLDERS[input.input_type]}
             error={errors.input_url}
             validate={api.validateVodInput}
+            onProbe={(p) => setSource(sourceInfoFromProbe(p))}
             onChange={(v) => setInput({ ...input, input_url: v })}
           />
           <ClipsEditor clips={input.clips} onChange={(clips) => setInput({ ...input, clips })} />
@@ -177,10 +191,10 @@ export function VodPage({
             <FieldGrid cols={3}>
               <TextInput
                 className="md:col-span-2"
-                label="Subtitle URL (.srt or .vtt)"
+                label="Subtitle URL (.vtt, .srt, .ttml …)"
                 mono
                 value={input.subtitle_url}
-                placeholder="https://cdn.example.com/subs.vtt"
+                placeholder="https://cdn.example.com/subs.vtt or s3://bucket/subs.vtt"
                 onChange={(v) => setInput({ ...input, subtitle_url: v })}
               />
               <SelectInput
@@ -226,8 +240,10 @@ export function VodPage({
               <TextInput label="CloudFront domain" mono value={output.s3_cloudfront_domain} placeholder="Environment default"
                 onChange={(v) => setOutput({ ...output, s3_cloudfront_domain: v })} />
               <p className="text-small text-ink-muted md:col-span-3">
-                The package is built on the server, uploaded once it is complete, then deleted there. If the
-                upload fails the job fails — output is never kept on the server.
+                The package is built and validated on the server, then published to S3 in order — segments,
+                then variant playlists, the master last — with every object verified, and objects left from an
+                earlier run under the same path removed. If the upload fails, the job fails and the package
+                is kept so the upload can be retried from Jobs without transcoding again.
               </p>
             </FieldGrid>
           ) : (
@@ -243,22 +259,33 @@ export function VodPage({
 
           <SubSection title={isHls ? 'HLS packaging' : 'MP4'}>
             {isHls ? (
-              <FieldGrid cols={4}>
-                <TextInput label="Master playlist name" mono value={output.master_filename} hint="Without .m3u8"
-                  onChange={(v) => setOutput({ ...output, master_filename: v })} />
-                <NumberInput label="Segment length (s)" value={output.segment_length} min={1} max={60}
-                  error={errors.segment_length}
-                  onChange={(n) => setOutput({ ...output, segment_length: n })} />
-                <SelectInput label="Playlist type" value={output.hls_playlist_type} options={VOD_HLS_PLAYLIST_TYPES}
-                  onChange={(v) => setOutput({ ...output, hls_playlist_type: v })} />
-                <NumberInput label="List size" value={output.hls_list_size} min={0} hint="0 = every segment"
-                  onChange={(n) => setOutput({ ...output, hls_list_size: Number.isNaN(n) ? 0 : n })} />
-                <SelectInput label="HLS flags" value={output.hls_flags} options={VOD_HLS_FLAGS}
-                  onChange={(v) => setOutput({ ...output, hls_flags: v })} />
-              </FieldGrid>
+              <div className="space-y-4">
+                <FieldGrid cols={3}>
+                  <TextInput label="Master playlist name" mono value={output.master_filename} hint="Without .m3u8"
+                    onChange={(v) => setOutput({ ...output, master_filename: v })} />
+                  <NumberInput label="Segment length (s)" value={output.segment_length} min={0.5} max={60} step={0.5}
+                    error={errors.segment_length}
+                    hint="Rounded to whole frames. Clip joins and ad cues add extra cuts."
+                    onChange={(n) => setOutput({ ...output, segment_length: n })} />
+                </FieldGrid>
+                <CheckboxField
+                  checked={extras.scte35_pid_in_pmt}
+                  onChange={(v) => setExtras({ ...extras, scte35_pid_in_pmt: v })}
+                  label="Declare a SCTE-35 stream in every segment's PMT"
+                  description="As MediaConvert does: players and packagers see a scte_35 data stream. No packets are added."
+                />
+                {extras.scte35_pid_in_pmt && (
+                  <FieldGrid cols={3}>
+                    <TextInput label="SCTE-35 PID" mono value={extras.scte35_pid} placeholder="0x1F4"
+                      hint="0x20 – 0x1FFE (decimal or 0x…)"
+                      onChange={(v) => setExtras({ ...extras, scte35_pid: v })} />
+                  </FieldGrid>
+                )}
+              </div>
             ) : (
               <FieldGrid cols={3}>
-                <TextInput label="File name" mono value={output.master_filename} hint="Without .mp4"
+                <TextInput label="File name" mono value={output.master_filename}
+                  hint="Without .mp4. The top rendition is <name>.mp4, the others <name>_<height>p.mp4."
                   onChange={(v) => setOutput({ ...output, master_filename: v })} />
               </FieldGrid>
             )}
@@ -279,7 +306,10 @@ export function VodPage({
           subtitle="The rendition ladder"
           status={<span className={variants.length ? 'chip-blue' : 'chip-neutral'}>{variants.length} rendition{variants.length === 1 ? '' : 's'}</span>}
         >
-          <VariantLadder mode="vod" value={variants} onChange={setVariants} error={errors.variants} />
+          <VariantLadder mode="vod" value={variants} onChange={setVariants} error={errors.variants}
+            source={source} segmentLength={output.segment_length} />
+          <EncodingOptions value={options} onChange={setOptions} source={source}
+            extras={extras} onExtrasChange={setExtras} />
         </CollapsibleCard>
 
         <CollapsibleCard
@@ -315,8 +345,9 @@ export function VodPage({
                 onChange={(v) => setEsam({ ...esam, esam_mcc_xml: v })}
               />
               <InlineAlert tone="info">
-                After FFmpeg finishes, each signal&apos;s NPT time is mapped to its segment on the output
-                timeline (clips included) and the CUE markers are written after that segment.
+                Each signal&apos;s NPT time is mapped onto the output timeline (clips included). Every rendition
+                gets a keyframe and a segment cut exactly at the cue, and the CUE markers sit on that segment
+                boundary. Duplicate signals are dropped, and a signal within 10 frames of a clip end snaps to it.
               </InlineAlert>
             </div>
           ) : (
@@ -330,8 +361,10 @@ export function VodPage({
       <Modal
         open={!!started}
         size="md"
-        title="VOD job started"
-        status={<span className="chip-blue">Running</span>}
+        title={started?.message === 'VOD job queued' ? 'VOD job queued' : 'VOD job started'}
+        status={started?.message === 'VOD job queued'
+          ? <span className="chip-neutral">Queued</span>
+          : <span className="chip-blue">Running</span>}
         onClose={() => {
           setStarted(null)
           onOpenJobs()
@@ -340,7 +373,7 @@ export function VodPage({
           <>
             <button type="button" className="btn-accent" onClick={stopStarted}>
               <IconStop size={14} />
-              Stop job
+              Cancel job
             </button>
             <button
               type="button"
@@ -357,7 +390,8 @@ export function VodPage({
       >
         <StartedDetails idLabel="Job ID" id={started?.job_id} playbackUrl={started?.playback_url} />
         <p className="mt-4 text-small text-ink-muted">
-          Transcoding runs in the background. Progress and logs are on the Jobs page.
+          Transcoding runs in the background; jobs beyond the server&apos;s limit wait in a queue. Progress,
+          the current stage and logs are on the Jobs page.
         </p>
       </Modal>
     </>

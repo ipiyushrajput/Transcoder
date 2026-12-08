@@ -11,12 +11,40 @@ export const STATUS_CHIP: Record<JobStatus, string> = {
   FAILED: 'chip-pink',
   STOPPED: 'chip-violet',
   PENDING: 'chip-neutral',
+  CANCELLED: 'chip-violet',
 }
 
 /** What the status column says. A running live channel has no end, so it is "In progress". */
 export function statusLabel(status: JobStatus, type: JobType): string {
   if (status === 'RUNNING') return type === 'LIVE' ? 'In progress' : 'Running'
+  if (status === 'PENDING' && type === 'VOD') return 'Queued'
   return status.charAt(0) + status.slice(1).toLowerCase()
 }
 
-export const STATUSES: JobStatus[] = ['RUNNING', 'COMPLETED', 'FAILED', 'STOPPED', 'PENDING']
+export const STATUSES: JobStatus[] = ['RUNNING', 'PENDING', 'COMPLETED', 'FAILED', 'CANCELLED', 'STOPPED']
+
+/** VOD pipeline stage → words for the progress column (AI-Transcoder's stage names). */
+export const STAGE_LABEL: Record<string, string> = {
+  QUEUED: 'queued',
+  FETCHING_INPUT: 'fetching input',
+  PROBING: 'probing',
+  ANALYZING_AUDIO: 'measuring loudness',
+  TRANSCODING: 'encoding',
+  MERGING: 'merging clips',
+  PACKAGING_HLS: 'packaging',
+  SUBTITLES: 'subtitles',
+  MANIFEST: 'master playlist',
+  AD_MARKERS: 'ad markers',
+  THUMBNAILS: 'thumbnails',
+  VALIDATING_OUTPUT: 'validating',
+  UPLOADING: 'uploading',
+  CLEANUP: 'finishing',
+  DONE: 'done',
+  VALIDATION: 'checking the request',
+  INTERRUPTED: 'interrupted by a restart',
+}
+
+export function stageLabel(stage: string | null | undefined): string {
+  if (!stage) return ''
+  return STAGE_LABEL[stage] ?? stage.toLowerCase().replace(/_/g, ' ')
+}

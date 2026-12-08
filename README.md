@@ -12,6 +12,7 @@ shared ALB, under the path **`/transcoder/`**, configured only from a git-ignore
 |---|---|
 | [`docs/INFRA_REQUEST.md`](docs/INFRA_REQUEST.md) | The infra team: ports, ALB, security groups, EC2, RDS, S3, IAM, CloudFront |
 | [`docs/PRODUCTION_DEPLOYMENT.md`](docs/PRODUCTION_DEPLOYMENT.md) | Installing, upgrading, operating and verifying an environment |
+| [`docs/VOD_ENGINE.md`](docs/VOD_ENGINE.md) | How a VOD job runs (AI-Transcoder parity): stages, FFmpeg commands, follow-source options, ESAM, validation, S3 publish |
 | [`docs/PRODUCTION_READINESS_PLAN.md`](docs/PRODUCTION_READINESS_PLAN.md) | The phased plan this setup was built from |
 | This README | Architecture, local development, API and FFmpeg reference |
 
@@ -505,6 +506,9 @@ Job responses never contain the MediaPackage password; they carry `mediapackage_
 ---
 
 ## FFmpeg Command Structure
+
+> The VOD pipeline now follows AI-Transcoder; [`docs/VOD_ENGINE.md`](docs/VOD_ENGINE.md) is the
+> current description of its commands. The notes below describe the earlier design where they differ.
 
 ### VOD Multi-Bitrate HLS
 

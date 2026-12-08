@@ -1,19 +1,26 @@
 import { describe, expect, it } from 'vitest'
 import { formatBitrate, parseServerTime, secsToHMS } from './format'
-import { STATUS_CHIP, statusLabel } from './status'
+import { STATUS_CHIP, stageLabel, statusLabel } from './status'
 import { availableAv1Libraries, clampAv1Preset, pickAv1Default } from './av1'
 
 describe('status chips', () => {
   it('maps every status to a Signal Clarity chip', () => {
     expect(STATUS_CHIP).toEqual({
       RUNNING: 'chip-blue', COMPLETED: 'chip-clean', FAILED: 'chip-pink',
-      STOPPED: 'chip-violet', PENDING: 'chip-neutral',
+      STOPPED: 'chip-violet', PENDING: 'chip-neutral', CANCELLED: 'chip-violet',
     })
   })
   it('says In progress for a running live channel, Running for VOD', () => {
     expect(statusLabel('RUNNING', 'LIVE')).toBe('In progress')
     expect(statusLabel('RUNNING', 'VOD')).toBe('Running')
     expect(statusLabel('FAILED', 'VOD')).toBe('Failed')
+    expect(statusLabel('PENDING', 'VOD')).toBe('Queued')
+    expect(statusLabel('CANCELLED', 'VOD')).toBe('Cancelled')
+  })
+  it('names pipeline stages in words', () => {
+    expect(stageLabel('PACKAGING_HLS')).toBe('packaging')
+    expect(stageLabel('SOMETHING_NEW')).toBe('something new')
+    expect(stageLabel(null)).toBe('')
   })
 })
 

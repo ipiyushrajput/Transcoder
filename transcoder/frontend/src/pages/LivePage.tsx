@@ -9,7 +9,8 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
-import type { LiveInputForm, LiveOutputForm, LivePrefill, StartResult, Variant } from '../api/types'
+import type { EncodeOptions, LiveInputForm, LiveOutputForm, LivePrefill, SourceInfo, StartResult, Variant } from '../api/types'
+import { EncodingOptions } from '../components/EncodingOptions'
 import { CollapsibleCard } from '../components/CollapsibleCard'
 import { InputUrlField } from '../components/InputUrlField'
 import { PageBody, PageHeader } from '../components/layout/PageHeader'
@@ -19,7 +20,9 @@ import { InlineAlert, LiveChip, SegmentedControl, Spinner } from '../components/
 import { CheckboxField, FieldGrid, NumberInput, SelectInput, SubSection, TextInput } from '../components/ui/forms'
 import { IconLive, IconRefresh, IconStop } from '../components/ui/icons'
 import { shortId } from '../lib/format'
+import { sourceInfoFromProbe } from '../lib/variant'
 import {
+  DEFAULT_ENCODE_OPTIONS,
   INPUT_PLACEHOLDERS,
   LIVE_DEFAULT_INPUT,
   LIVE_DEFAULT_OUTPUT,
@@ -42,6 +45,8 @@ export function LivePage({
   const [input, setInput] = useState<LiveInputForm>(LIVE_DEFAULT_INPUT)
   const [output, setOutput] = useState<LiveOutputForm>(LIVE_DEFAULT_OUTPUT)
   const [variants, setVariants] = useState<Variant[]>([])
+  const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
+  const [source, setSource] = useState<SourceInfo | null>(null)
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -56,6 +61,8 @@ export function LivePage({
     setInput(p.input)
     setOutput(p.output)
     setVariants(p.variants)
+    setOptions(p.options)
+    setSource(null)
     setErrors({})
     setSubmitError('')
     if (p.mode === 'edit' && p.jobId) {
@@ -74,6 +81,8 @@ export function LivePage({
     setInput(LIVE_DEFAULT_INPUT)
     setOutput(LIVE_DEFAULT_OUTPUT)
     setVariants([])
+    setOptions(DEFAULT_ENCODE_OPTIONS)
+    setSource(null)
     setErrors({})
     setSubmitError('')
     setEdit(null)
@@ -101,6 +110,7 @@ export function LivePage({
       name: input.channel_name.trim() || output.master_filename || 'live-channel',
       ...input,
       ...output,
+      ...options,
       variants,
     }
     try {
@@ -209,6 +219,7 @@ export function LivePage({
             placeholder={INPUT_PLACEHOLDERS[input.input_type]}
             error={errors.input_url}
             validate={api.validateLiveInput}
+            onProbe={(p) => setSource(sourceInfoFromProbe(p))}
             onChange={(v) => setInput({ ...input, input_url: v })}
           />
           {input.input_type === 'HLS' && (
@@ -337,7 +348,9 @@ export function LivePage({
           subtitle="The rendition ladder"
           status={<span className={variants.length ? 'chip-blue' : 'chip-neutral'}>{variants.length} rendition{variants.length === 1 ? '' : 's'}</span>}
         >
-          <VariantLadder mode="live" value={variants} onChange={setVariants} error={errors.variants} />
+          <VariantLadder mode="live" value={variants} onChange={setVariants} error={errors.variants}
+            source={source} segmentLength={output.segment_length} />
+          <EncodingOptions value={options} onChange={setOptions} source={source} />
         </CollapsibleCard>
       </PageBody>
 

@@ -88,8 +88,8 @@ export const api = {
   listJobs: (query: { page?: number; per_page?: number; type?: string; status?: string }) =>
     request<JobsPage>('/jobs', { query }),
   getJob: (jobId: string) => request<JobDetail>(`/jobs/${encodeURIComponent(jobId)}`),
-  getJobLogs: (jobId: string, tail = 300) =>
-    request<{ job_id: string; logs: string }>(`/jobs/${encodeURIComponent(jobId)}/logs`, { query: { tail } }),
+  getJobLogs: (jobId: string, tail = 300, type: 'job' | 'ffmpeg' | 'error' = 'job') =>
+    request<{ job_id: string; logs: string }>(`/jobs/${encodeURIComponent(jobId)}/logs`, { query: { tail, type } }),
   deleteJob: (jobId: string) =>
     request<{ message: string }>(`/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
 
@@ -97,6 +97,8 @@ export const api = {
   validateVodInput: (url: string) => post<ValidationResult>('/vod/validate-input', { url }),
   startVod: (payload: VodFormPayload) => post<StartResult>('/vod/start', payload),
   stopVod: (jobId: string) => post<{ message: string }>('/vod/stop', { job_id: jobId }),
+  /** Publishes the package a failed upload left on the server, without transcoding again. */
+  retryUpload: (jobId: string) => post<{ message: string }>(`/vod/${encodeURIComponent(jobId)}/retry-upload`, {}),
 
   // --- Live ---
   validateLiveInput: (url: string) => post<ValidationResult>('/live/validate-input', { url }),

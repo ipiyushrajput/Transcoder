@@ -169,6 +169,10 @@ def parse_probe_info(probe: dict) -> dict:
                 "fps": stream.get("avg_frame_rate"),
                 "bitrate_kbps": round(int(stream.get("bit_rate", 0)) / 1000) if stream.get("bit_rate") else None,
                 "pixel_format": stream.get("pix_fmt"),
+                "pix_fmt": stream.get("pix_fmt"),
+                "field_order": stream.get("field_order"),
+                "sample_aspect_ratio": stream.get("sample_aspect_ratio"),
+                "color_primaries": stream.get("color_primaries"),
             })
         elif codec_type == "audio":
             info["audio"].append({

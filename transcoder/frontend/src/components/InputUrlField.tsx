@@ -15,12 +15,15 @@ export function InputUrlField({
   placeholder,
   error,
   validate,
+  onProbe,
 }: {
   value: string
   onChange: (value: string) => void
   placeholder?: string
   error?: string
   validate: (url: string) => Promise<ValidationResult>
+  /** Receives what ffprobe found (null when it changes or fails), for follow-source hints. */
+  onProbe?: (probe: ProbeInfo | null) => void
 }) {
   const [checking, setChecking] = useState(false)
   const [result, setResult] = useState<ValidationResult | null>(null)
@@ -30,9 +33,12 @@ export function InputUrlField({
     setChecking(true)
     setResult(null)
     try {
-      setResult(await validate(value.trim()))
+      const r = await validate(value.trim())
+      setResult(r)
+      onProbe?.(r.probe ?? null)
     } catch (e) {
       setResult({ valid: false, message: (e as Error).message })
+      onProbe?.(null)
     } finally {
       setChecking(false)
     }
@@ -52,6 +58,7 @@ export function InputUrlField({
           onChange={(v) => {
             onChange(v)
             setResult(null)
+            onProbe?.(null)
           }}
         />
         <button

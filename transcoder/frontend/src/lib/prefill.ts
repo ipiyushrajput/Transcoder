@@ -4,6 +4,7 @@
  */
 
 import type {
+  EncodeOptions,
   EsamForm,
   JobDetail,
   LiveInputForm,
@@ -12,6 +13,7 @@ import type {
   Variant,
   VodInputForm,
   VodOutputForm,
+  VodExtras,
   VodPrefill,
 } from '../api/types'
 
@@ -72,21 +74,47 @@ export const VOD_DEFAULT_VARIANT: Variant = {
   width: 1280,
   height: 720,
   video_codec: 'libx264',
+  rate_control: 'cbr',
   video_bitrate: 2_000_000,
-  framerate: '25',
-  gop: 60,
+  crf: null,
+  maxrate: null,
+  bufsize: null,
+  framerate: 'source',
+  gop_seconds: 'source',
   reference_frames: 4,
-  profile: 'main',
-  level: '4.1',
+  profile: 'auto',
+  level: 'auto',
+  preset: '',
+  threads: 0,
+  video_format: 'source',
+  extra_params: '',
   audio_codec: 'aac',
   audio_bitrate: 128_000,
-  sample_rate: 48_000,
 }
 
 export const LIVE_DEFAULT_VARIANT: Variant = {
   ...VOD_DEFAULT_VARIANT,
-  framerate: '30',
   reference_frames: 2,
+}
+
+/** Job-level picture & sound: follow the source wherever it can. */
+export const DEFAULT_ENCODE_OPTIONS: EncodeOptions = {
+  deinterlace: 'auto',
+  aspect_mode: 'pad',
+  output_aspect: 'rung',
+  color: 'source',
+  audio_sample_rate: 'source',
+  audio_channels: 'source',
+}
+
+export const DEFAULT_VOD_EXTRAS: VodExtras = {
+  loudnorm_enabled: false,
+  loudnorm_i: -23,
+  loudnorm_lra: 7,
+  loudnorm_tp: -2,
+  thumbnails_enabled: false,
+  scte35_pid_in_pmt: true,
+  scte35_pid: '0x1F4',
 }
 
 // --- option lists ---------------------------------------------------------------------------
@@ -170,9 +198,51 @@ export const AUDIO_CODECS = {
 }
 
 export const FRAMERATES = ['23.976', '24', '25', '29.97', '30', '50', '59.94', '60'].map((f) => o(f, `${f} fps`))
-export const PROFILES = ['baseline', 'main', 'high'].map((p) => o(p))
-export const LEVELS = ['3.0', '3.1', '3.2', '4.0', '4.1', '5.0', '5.1'].map((l) => o(l))
-export const GOPS = [25, 30, 48, 50, 60, 75, 90, 100, 120].map((g) => ({ value: g, label: `${g} frames` }))
+export const PROFILES: Record<string, { value: string; label: string }[]> = {
+  libx264: [o('auto', 'Auto'), o('baseline', 'Baseline'), o('main', 'Main'), o('high', 'High'), o('high10', 'High 10 (10-bit)')],
+  libx265: [o('auto', 'Auto'), o('main', 'Main'), o('main10', 'Main 10 (10-bit)')],
+}
+export const LEVELS = [o('auto', 'Auto'), ...['3.0', '3.1', '3.2', '4.0', '4.1', '4.2', '5.0', '5.1', '5.2'].map((l) => o(l))]
+export const GOP_SECONDS = [1, 2, 4, 6].map((g) => o(String(g), `${g} s`))
+export const VIDEO_FORMATS = [
+  o('source', 'Follow source'),
+  o('yuv420p', '8-bit 4:2:0 · TV range'),
+  o('yuvj420p', '8-bit 4:2:0 · full range'),
+  o('yuv420p10le', '10-bit 4:2:0 · TV range'),
+  o('yuvj420p10le', '10-bit 4:2:0 · full range'),
+]
+export const DEINTERLACE_MODES = [
+  o('auto', 'Auto — only when the source is interlaced'),
+  o('always', 'Always'),
+  o('never', 'Never'),
+]
+export const ASPECT_MODES = [
+  o('pad', 'Fit + pad (letterbox / pillarbox)'),
+  o('crop', 'Fill + crop'),
+  o('stretch', 'Stretch to the box'),
+]
+export const OUTPUT_ASPECTS = [
+  o('rung', 'As set per rendition'),
+  o('source', 'Follow source'),
+  o('16:9', '16:9'),
+  o('4:3', '4:3'),
+  o('21:9', '21:9'),
+  o('custom', 'Custom…'),
+]
+export const COLORS = [
+  o('source', 'Follow source'),
+  o('bt709', 'BT.709 (HD SDR)'),
+  o('bt601', 'BT.601 (SD)'),
+  o('bt2020', 'BT.2020'),
+  o('none', 'Untagged'),
+]
+export const AUDIO_SAMPLE_RATES = [o('source', 'Follow source'), o('44100', '44.1 kHz'), o('48000', '48 kHz')]
+export const AUDIO_CHANNELS = [
+  o('source', 'Follow source'),
+  o('1', 'Mono'),
+  o('2', 'Stereo (downmix)'),
+  o('6', '5.1'),
+]
 export const REFS = [1, 2, 3, 4, 5, 6].map((r) => ({ value: r, label: String(r) }))
 export const AUDIO_BITRATES = [64, 96, 112, 128, 160, 192, 224, 256, 320].map((k) => ({
   value: k * 1000, label: `${k} kbps`,
@@ -181,14 +251,63 @@ export const SAMPLE_RATES = [32000, 44100, 48000].map((s) => ({ value: s, label:
 
 // --- conversions -------------------------------------------------------------------------------
 
-function cleanVariant(v: Variant): Variant {
+/** A stored or template rendition as form state: follow-source values kept literally. */
+export function cleanVariant(v: Variant): Variant {
+  const source = v.resolution === 'source' || (v.width as unknown) === 'source' || (v.height as unknown) === 'source'
+  const out: Variant = {
+    ...VOD_DEFAULT_VARIANT,
+    width: source ? null : v.width,
+    height: source ? null : v.height,
+    video_codec: v.video_codec ?? 'libx264',
+    rate_control: v.rate_control ?? 'cbr',
+    video_bitrate: v.video_bitrate ?? null,
+    crf: v.crf ?? null,
+    maxrate: v.maxrate ?? null,
+    bufsize: v.bufsize ?? null,
+    framerate: v.framerate === undefined || v.framerate === null || v.framerate === '' ? 'source' : String(v.framerate),
+    gop_seconds: v.gop_seconds ?? 'source',
+    reference_frames: v.reference_frames ?? 4,
+    profile: v.profile || 'auto',
+    level: v.level || 'auto',
+    preset: v.preset ?? '',
+    threads: v.threads ?? 0,
+    video_format: v.video_format ?? 'source',
+    extra_params: v.extra_params ?? '',
+    audio_codec: v.audio_codec ?? 'aac',
+    audio_bitrate: v.audio_bitrate ?? 128_000,
+    av1_preset: v.av1_preset ?? null,
+    av1_segment_ext: v.av1_segment_ext ?? null,
+  }
+  if (source) out.resolution = 'source'
+  return out
+}
+
+/** Job-level options from a job's stored options (or its submitted config). */
+export function encodeOptionsFrom(o: Record<string, unknown> | null | undefined): EncodeOptions {
+  const d = DEFAULT_ENCODE_OPTIONS
+  const s = (k: keyof EncodeOptions) => (o && o[k] !== undefined && o[k] !== null ? String(o[k]) : d[k])
   return {
-    width: v.width, height: v.height,
-    video_codec: v.video_codec, video_bitrate: v.video_bitrate,
-    framerate: String(v.framerate ?? ''), gop: v.gop, reference_frames: v.reference_frames,
-    profile: v.profile, level: v.level,
-    audio_codec: v.audio_codec, audio_bitrate: v.audio_bitrate, sample_rate: v.sample_rate,
-    av1_preset: v.av1_preset ?? null, av1_segment_ext: v.av1_segment_ext ?? null,
+    deinterlace: s('deinterlace') as EncodeOptions['deinterlace'],
+    aspect_mode: s('aspect_mode') as EncodeOptions['aspect_mode'],
+    output_aspect: s('output_aspect'),
+    color: s('color'),
+    audio_sample_rate: s('audio_sample_rate'),
+    audio_channels: s('audio_channels'),
+  }
+}
+
+export function vodExtrasFrom(o: Record<string, unknown> | null | undefined): VodExtras {
+  const d = DEFAULT_VOD_EXTRAS
+  const get = <K extends keyof VodExtras>(k: K): VodExtras[K] =>
+    (o && o[k] !== undefined && o[k] !== null ? o[k] : d[k]) as VodExtras[K]
+  return {
+    loudnorm_enabled: !!get('loudnorm_enabled'),
+    loudnorm_i: Number(get('loudnorm_i')),
+    loudnorm_lra: Number(get('loudnorm_lra')),
+    loudnorm_tp: Number(get('loudnorm_tp')),
+    thumbnails_enabled: !!get('thumbnails_enabled'),
+    scte35_pid_in_pmt: get('scte35_pid_in_pmt') !== false,
+    scte35_pid: String(get('scte35_pid')),
   }
 }
 
@@ -196,9 +315,12 @@ const str = (v: string | null | undefined, fallback = '') => v ?? fallback
 const num = (v: number | null | undefined, fallback: number) =>
   v === null || v === undefined || Number.isNaN(v) ? fallback : v
 
-/** A VOD job → a new VOD form (Clone). */
+/** A VOD job → a new VOD form (Clone). Follow-source values are kept, not the resolved ones. */
 export function buildVodPrefill(job: JobDetail): VodPrefill {
   const d = VOD_DEFAULT_OUTPUT
+  const cfg = (job.config ?? null) as Record<string, unknown> | null
+  const opts = { ...(job.options ?? {}), ...(cfg ?? {}) } as Record<string, unknown>
+  const variants = (cfg?.variants as Variant[] | undefined) ?? job.variants ?? []
   return {
     mode: 'clone',
     input: {
@@ -225,12 +347,14 @@ export function buildVodPrefill(job: JobDetail): VodPrefill {
       hls_list_size: num(job.hls_list_size, d.hls_list_size),
       preset: str(job.preset, d.preset),
     },
-    variants: (job.variants ?? []).map(cleanVariant),
+    variants: variants.map(cleanVariant),
     esam: {
       esam_enabled: !!job.esam_enabled,
       esam_scc_xml: str(job.esam_scc_xml),
       esam_mcc_xml: str(job.esam_mcc_xml),
     },
+    options: encodeOptionsFrom(opts),
+    extras: vodExtrasFrom(opts),
   }
 }
 
@@ -271,6 +395,7 @@ export function buildLivePrefill(job: JobDetail, mode: 'clone' | 'edit' = 'clone
       preset: str(job.preset, d.preset),
     },
     variants: (job.variants ?? []).map(cleanVariant),
+    options: encodeOptionsFrom(job.options as Record<string, unknown> | null),
   }
 }
 
@@ -291,7 +416,8 @@ export function buildCopyConfig(job: JobDetail): Record<string, unknown> {
     hls_flags: job.hls_flags,
     hls_list_size: job.hls_list_size,
     preset: job.preset,
-    variants: (job.variants ?? []).map(cleanVariant),
+    ...(job.options ?? {}),
+    variants: ((job.config?.variants as Variant[] | undefined) ?? job.variants ?? []).map(cleanVariant),
   }
   if (job.s3_bucket) Object.assign(base, { s3_bucket: job.s3_bucket, s3_path: job.s3_path, s3_cloudfront_domain: job.s3_cloudfront_domain })
   if (job.local_path) base.local_path = job.local_path

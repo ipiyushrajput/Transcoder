@@ -73,3 +73,25 @@ describe('TIMECODE', () => {
     expect(TIMECODE.test('1:00:00')).toBe(false)
   })
 })
+
+describe('Clone keeps follow-source and picture & sound options', () => {
+  it('prefers the submitted config over the stored columns', () => {
+    const p = buildVodPrefill({
+      ...base, type: 'VOD', status: 'COMPLETED',
+      options: { deinterlace: 'never', loudnorm_enabled: true, loudnorm_i: -24, scte35_pid: '500' },
+      config: {
+        variants: [{ resolution: 'source', video_codec: 'libx265', rate_control: 'crf', crf: 27,
+          maxrate: 3_000_000, framerate: 'half', audio_codec: 'aac', audio_bitrate: 160_000 }],
+        color: 'bt709',
+      },
+    })
+    expect(p.variants[0]).toMatchObject({ resolution: 'source', width: null, framerate: 'half', rate_control: 'crf', crf: 27 })
+    expect(p.options).toMatchObject({ deinterlace: 'never', color: 'bt709', audio_sample_rate: 'source' })
+    expect(p.extras).toMatchObject({ loudnorm_enabled: true, loudnorm_i: -24, scte35_pid: '500', scte35_pid_in_pmt: true })
+  })
+
+  it('copies the options into Copy config', () => {
+    const cfg = buildCopyConfig({ ...base, options: { deinterlace: 'always' } })
+    expect(cfg.deinterlace).toBe('always')
+  })
+})
