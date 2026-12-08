@@ -83,6 +83,16 @@ def _int(name: str, default: int) -> int:
         raise ValueError(f"{name}={raw!r} is not an integer") from e
 
 
+def _float(name: str, default: float) -> float:
+    raw = _str(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not a number.")
+
+
 def _bool(name: str, default: bool) -> bool:
     raw = _str(name).lower()
     if not raw:
@@ -159,6 +169,19 @@ class Settings:
     # Inputs
     input_allow_private_hosts: bool
     input_allow_local_files: bool
+
+    # VOD engine (AI-Transcoder parity). Defaults match AI-Transcoder.
+    cpu_budget: int              # cores shared by every encode on this server (0 = cpu_count)
+    cpu_slot_dir: Path           # flock'd slot files backing the budget
+    ffmpeg_stall_seconds: int    # stop an FFmpeg whose time= does not advance for this long
+    ffmpeg_max_seconds: int      # hard limit per FFmpeg command (0 = none)
+    ffprobe_timeout_seconds: int
+    disk_space_factor: float     # scratch reserved per VOD job = estimated source size x this
+    disk_wait_seconds: int       # how long a job waits for other jobs to free scratch space
+    max_queued_vod_jobs: int     # PENDING jobs accepted beyond MAX_VOD_JOBS (then 429)
+    s3_upload_threads: int
+    alert_webhook_url: str       # receives a JSON POST for every FAILED VOD job
+    retained_dir: Path           # packages kept after a failed upload, for "Retry upload"
 
     @property
     def environment(self) -> Environment:
@@ -291,6 +314,17 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         cloudfront_domain=_str("CLOUDFRONT_DOMAIN").rstrip("/"),
         input_allow_private_hosts=_bool("INPUT_ALLOW_PRIVATE_HOSTS", local),
         input_allow_local_files=_bool("INPUT_ALLOW_LOCAL_FILES", local),
+        cpu_budget=_int("CPU_BUDGET", 0),
+        cpu_slot_dir=_path("CPU_SLOT_DIR", data_dir / "cpu-slots"),
+        ffmpeg_stall_seconds=_int("FFMPEG_STALL_SECONDS", 600),
+        ffmpeg_max_seconds=_int("FFMPEG_MAX_SECONDS", 0),
+        ffprobe_timeout_seconds=_int("FFPROBE_TIMEOUT_SECONDS", 120),
+        disk_space_factor=_float("DISK_SPACE_FACTOR", 3.0),
+        disk_wait_seconds=_int("DISK_WAIT_SECONDS", 1800),
+        max_queued_vod_jobs=_int("MAX_QUEUED_VOD_JOBS", 100),
+        s3_upload_threads=max(1, min(64, _int("S3_UPLOAD_THREADS", 16))),
+        alert_webhook_url=_str("ALERT_WEBHOOK_URL"),
+        retained_dir=_path("TRANSCODER_RETAINED_DIR", data_dir / "retained"),
     )
 
 

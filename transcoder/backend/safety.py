@@ -101,6 +101,12 @@ def check_input_url(url: str, field: str = "Input URL", settings=None) -> None:
                                 f"Use an http(s), rtmp or srt URL.")
         return
 
+    if scheme == "s3":
+        # Read with the instance role (no network address involved); must name an object.
+        if not parts.netloc or not parts.path.strip("/"):
+            raise UnsafeRequest(f"{field}: an S3 input must be s3://bucket/key.")
+        return
+
     if scheme not in ALLOWED_SCHEMES:
         raise UnsafeRequest(f"{field}: the '{scheme}' scheme is not supported.")
 

@@ -5,8 +5,9 @@ stops — a deploy, a crash, a reboot — systemd kills its FFmpeg children with
 (KillMode=control-group), but the database still says RUNNING. Left alone, those rows
 would show "In Progress" forever and their Stop buttons would do nothing. So at startup:
 
-- every RUNNING/PENDING **VOD** job is marked FAILED with a clear reason (a VOD encode
-  cannot resume half-way; the user re-runs or clones it);
+- every RUNNING **VOD** job is marked FAILED (error stage INTERRUPTED) with a clear reason
+  (a VOD encode cannot resume half-way; the user re-runs or clones it), and every PENDING
+  (queued) VOD job is queued again from its stored configuration;
 - every RUNNING **live** channel is started again under the same job id from its stored
   configuration (TRANSCODER_RESUME_LIVE=true), or marked STOPPED (false);
 - leftover work directories from the dead process are deleted;
@@ -47,6 +48,15 @@ def prune_logs(settings) -> int:
             try:
                 if f.stat().st_mtime < cutoff:
                     f.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    vod_logs = root / "vod"
+    if vod_logs.is_dir():
+        for d in vod_logs.iterdir():
+            try:
+                if d.is_dir() and d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
                     removed += 1
             except OSError:
                 pass
@@ -134,7 +144,10 @@ def reconcile_jobs(settings, session_factory, start_live=None) -> dict:
         from live_transcoder import start_live_channel as start_live
     from routes.live_routes import _update_live_status_in_db
 
-    counts = {"vod_failed": 0, "live_resumed": 0, "live_stopped": 0, "live_failed": 0}
+    counts = {"vod_failed": 0, "vod_requeued": 0, "live_resumed": 0, "live_stopped": 0,
+              "live_failed": 0}
+    import json
+    to_requeue = []
     db = session_factory()
     try:
         stale = db.query(Job).filter(Job.status.in_(("RUNNING", "PENDING"))).all()
@@ -144,10 +157,19 @@ def reconcile_jobs(settings, session_factory, start_live=None) -> dict:
             if terminate_stale_ffmpeg(job.process_pid):
                 counts["stale_ffmpeg_stopped"] = counts.get("stale_ffmpeg_stopped", 0) + 1
             job.process_pid = None
+            if job.type == "VOD" and job.status == "PENDING" and job.config_json:
+                try:
+                    to_requeue.append(json.loads(job.config_json))
+                    job.stage = "QUEUED"
+                    job.progress_pct = 0
+                    continue
+                except ValueError:
+                    pass
             if job.type == "VOD":
                 job.status = "FAILED"
                 job.completed_at = now
                 job.error_message = INTERRUPTED
+                job.error_stage = "INTERRUPTED"
                 counts["vod_failed"] += 1
             elif settings.resume_live and job.status == "RUNNING":
                 variants = db.query(JobVariant).filter(JobVariant.job_id == job.job_id).all()
@@ -160,6 +182,16 @@ def reconcile_jobs(settings, session_factory, start_live=None) -> dict:
         db.commit()
     finally:
         db.close()
+
+    if to_requeue:
+        from vod_transcoder import submit_vod_job
+        from routes.vod_routes import update_job_fields
+        for cfg in to_requeue:
+            try:
+                submit_vod_job(cfg, update_job_fields)
+                counts["vod_requeued"] += 1
+            except Exception as e:
+                logging.error(f"Startup: could not re-queue VOD job {cfg.get('job_id')}: {e}")
 
     # Start outside the session: start_live_channel updates the row through its callback.
     for job_id, name, cfg in to_resume:

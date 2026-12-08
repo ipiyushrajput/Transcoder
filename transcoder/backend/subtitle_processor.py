@@ -11,8 +11,40 @@ from pathlib import Path
 from typing import List, Tuple, Optional
 
 
+def _read_webvtt_source(subtitle_url: str) -> Optional[str]:
+    """The text of a WebVTT source, or None when it is not WebVTT (or cannot be read).
+
+    WebVTT is parsed by our own tolerant parser (AI-Transcoder parity: SRT-style comma
+    milliseconds, numeric cue ids), because FFmpeg's reader drops every cue after the first
+    malformed timestamp."""
+    try:
+        if subtitle_url.lower().startswith(("http://", "https://")):
+            if not subtitle_url.lower().split("?")[0].endswith(".vtt"):
+                return None
+            import requests
+            r = requests.get(subtitle_url, timeout=60)
+            r.raise_for_status()
+            if len(r.content) > 50 * 1024 * 1024:
+                return None
+            text = r.content.decode("utf-8-sig", errors="replace")
+        else:
+            path = Path(subtitle_url[7:] if subtitle_url.startswith("file://") else subtitle_url)
+            if not path.is_file():
+                return None
+            text = path.read_bytes()[: 50 * 1024 * 1024].decode("utf-8-sig", errors="replace")
+    except Exception as e:
+        logging.warning(f"Could not read subtitle {subtitle_url} directly: {e}")
+        return None
+    return text if text.lstrip().startswith("WEBVTT") else None
+
+
 def convert_subtitle_to_vtt(ffmpeg_path: str, subtitle_url: str, output_vtt_path: str, timeout: int = 120) -> bool:
-    """Convert any subtitle input to a single WebVTT file."""
+    """Produce one WebVTT file from any subtitle input (WebVTT is used as is)."""
+    text = _read_webvtt_source(subtitle_url)
+    if text is not None:
+        Path(output_vtt_path).write_text(text, encoding="utf-8")
+        logging.info(f"Subtitle is WebVTT; using it directly: {output_vtt_path}")
+        return True
     cmd = [ffmpeg_path, "-y", "-i", subtitle_url, "-c:s", "webvtt", output_vtt_path]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -66,7 +98,7 @@ def parse_vtt_cues(vtt_path: Path) -> List[Tuple[float, float, str]]:
         if not block or block.startswith("WEBVTT") or block.startswith("NOTE") or "X-TIMESTAMP-MAP" in block:
             continue
         block_lines = block.splitlines()
-        ts_idx = next((i for i, l in enumerate(block_lines) if "-->" in l), None)
+        ts_idx = next((i for i, ln in enumerate(block_lines) if "-->" in ln), None)
         if ts_idx is None:
             continue
         ts_parts = block_lines[ts_idx].split("-->")
@@ -77,7 +109,7 @@ def parse_vtt_cues(vtt_path: Path) -> List[Tuple[float, float, str]]:
             end = _parse_vtt_time(ts_parts[1].strip().split()[0])
         except (ValueError, IndexError):
             continue
-        body = [l for l in block_lines[ts_idx + 1:] if l.strip()]
+        body = [ln for ln in block_lines[ts_idx + 1:] if ln.strip()]
         if body and end > start:
             cues.append((start, end, "\n".join(body)))
     return cues
@@ -114,12 +146,52 @@ def build_merged_timeline_cues(cues: List[Tuple[float, float, str]],
     return merged
 
 
+def merge_contiguous_cues(cues: List[Tuple[float, float, str]],
+                          time_tolerance: float = 0.05) -> List[Tuple[float, float, str]]:
+    """Merge cues whose start is within `time_tolerance` of the previous cue's end, joining
+    their text (MediaConvert-like; AI-Transcoder parity). Input must be sorted by start."""
+    if not cues:
+        return []
+    out = []
+    cur_s, cur_e, cur_t = cues[0]
+    for s, e, t in cues[1:]:
+        if s - cur_e <= time_tolerance:
+            cur_e = max(cur_e, e)
+            if t != cur_t:
+                cur_t = cur_t + "\n" + t
+        else:
+            out.append((cur_s, cur_e, cur_t))
+            cur_s, cur_e, cur_t = s, e, t
+    out.append((cur_s, cur_e, cur_t))
+    return out
+
+
+# Display names for the subtitle track's NAME attribute (ISO 639-1 / -2 codes).
+LANGUAGE_NAMES = {
+    "en": "English", "eng": "English", "es": "Spanish", "spa": "Spanish", "fr": "French",
+    "fra": "French", "fre": "French", "de": "German", "deu": "German", "ger": "German",
+    "it": "Italian", "ita": "Italian", "pt": "Portuguese", "por": "Portuguese",
+    "nl": "Dutch", "nld": "Dutch", "ko": "Korean", "kor": "Korean", "ja": "Japanese",
+    "jpn": "Japanese", "zh": "Chinese", "zho": "Chinese", "chi": "Chinese", "hi": "Hindi",
+    "hin": "Hindi", "ar": "Arabic", "ara": "Arabic", "ru": "Russian", "rus": "Russian",
+    "sv": "Swedish", "swe": "Swedish", "da": "Danish", "dan": "Danish", "no": "Norwegian",
+    "nor": "Norwegian", "fi": "Finnish", "fin": "Finnish", "pl": "Polish", "pol": "Polish",
+    "tr": "Turkish", "tur": "Turkish",
+}
+
+
+def language_name(code: str) -> str:
+    c = (code or "").strip()
+    return LANGUAGE_NAMES.get(c.lower(), c or "Subtitles")
+
+
 def segment_vtt_for_hls(merged_cues: List[Tuple[float, float, str]],
                         video_segments: List[Tuple[float, float, str, int]],
                         output_dir: str,
                         lang: str = "en",
                         start_number: int = 1,
-                        mpegts_base_90k: int = 126000) -> Optional[str]:
+                        mpegts_base_90k: int = 126000,
+                        min_overlap: float = 0.1) -> Optional[str]:
     """Write one VTT per video segment (aligned to video segment durations) and
     a matching HLS playlist. Returns the playlist path.
 
@@ -148,7 +220,9 @@ def segment_vtt_for_hls(merged_cues: List[Tuple[float, float, str]],
         mpegts = mpegts_base_90k + int(round(seg_start * 90000))
         body = [f"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:{mpegts}\n\n"]
         for (cstart, cend, ctext) in merged_cues:
-            if cstart < seg_end and cend > seg_start:
+            # A cue is included in a segment only when it overlaps it by >= 0.1 s, so a cue
+            # grazing a boundary does not flash for a frame in the next segment.
+            if min(cend, seg_end) - max(cstart, seg_start) >= min_overlap:
                 rel_start = max(cstart - seg_start, 0.0)
                 rel_end = min(cend - seg_start, seg_dur)
                 if rel_end > rel_start:

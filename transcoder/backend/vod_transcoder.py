@@ -1,358 +1,1168 @@
+"""VOD transcoding: clip → encode → merge → package → subtitles → manifest → ads →
+validate → publish. Mechanism matches AI-Transcoder (branch claude/sdk-v23-features),
+except that the encoders are libx264 / libx265 (and AV1) instead of wz264 / wz265.
+
+Stages and their share of the progress bar (AI-Transcoder's job_context weights):
+
+    QUEUED 0 · FETCHING_INPUT 0-5 · PROBING 5-8 · ANALYZING_AUDIO 8-12 · TRANSCODING 12-60
+    MERGING 60-68 · PACKAGING_HLS 68-80 · SUBTITLES 80-84 · MANIFEST 84-86 · AD_MARKERS 86-88
+    THUMBNAILS 88-89 · VALIDATING_OUTPUT 89-90 · UPLOADING 90-99 · CLEANUP 99-100
+
+Jobs wait in a queue (status PENDING) until one of MAX_VOD_JOBS workers is free; inside a
+job, clip encodes run in parallel under the machine-wide CPU budget (cpu_budget.py). Each
+job writes ``job.log``, ``error.log`` and ``ffmpeg.log`` under ``LOG_DIR/vod/<job_id>/``.
+"""
+import json
+import logging
+import math
 import os
 import re
-import json
-import uuid
 import shutil
-import logging
 import tempfile
-import subprocess
 import threading
-from fractions import Fraction
-from datetime import datetime
-from pathlib import Path
-from typing import List, Optional, Tuple
+import traceback
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from fractions import Fraction
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
 
-from esam_processor import (
-    parse_esam_scc_xml,
-    process_esam_on_output,
-    parse_variant_segments,
-    remap_esam_events_for_merged_clips,
-)
-from s3_uploader import (build_s3_client, upload_directory_to_s3,
-                         effective_s3_location, s3_playback_url)
-from config import get_settings
-from subtitle_processor import (
-    convert_subtitle_to_vtt,
-    parse_vtt_cues,
-    build_merged_timeline_cues,
-    segment_vtt_for_hls,
-)
+import ffmpeg_runner
+import media
 import time_utils
-from av1_utils import is_av1, av1_video_args, av1_codecs_string
+from av1_utils import av1_codecs_string, av1_video_args, is_av1
+from config import get_settings
+from esam_processor import (esam_force_times, parse_esam_scc_xml, parse_variant_segments,
+                            prepare_esam_events, process_esam_on_output,
+                            remap_esam_events_for_merged_clips)
+from ffmpeg_runner import Cancelled, FFmpegError
+from s3_uploader import (S3UploadError, build_s3_client, download_s3_object,
+                         effective_s3_location, publish_vod_package, s3_object_size,
+                         s3_playback_url)
+from subtitle_processor import (build_merged_timeline_cues, convert_subtitle_to_vtt,
+                                language_name, merge_contiguous_cues, parse_vtt_cues,
+                                segment_vtt_for_hls)
 
-# In-memory job registry
-_vod_jobs = {}
-_vod_locks = {}
-_executor = ThreadPoolExecutor(max_workers=max(1, get_settings().max_vod_jobs))
-_job_log_paths = {}  # job_id -> log_path (survives job cleanup for log retrieval)
+# ----------------------------------------------------------------------------
+# Stages
+# ----------------------------------------------------------------------------
+STAGES = {
+    "QUEUED": (0, 0), "FETCHING_INPUT": (0, 5), "PROBING": (5, 3), "ANALYZING_AUDIO": (8, 4),
+    "TRANSCODING": (12, 48), "MERGING": (60, 8), "PACKAGING_HLS": (68, 12),
+    "SUBTITLES": (80, 4), "MANIFEST": (84, 2), "AD_MARKERS": (86, 2), "THUMBNAILS": (88, 1),
+    "VALIDATING_OUTPUT": (89, 1), "UPLOADING": (90, 9), "CLEANUP": (99, 1),
+}
+TERMINAL = ("COMPLETED", "FAILED", "CANCELLED", "STOPPED")
 
-_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-_LOGS_DIR = str(get_settings().log_dir)
-# Created lazily (at job start): an unwritable directory must not stop the API from
-# importing; /api/health reports it instead.
+# Cores reserved by non-encode steps (AI-Transcoder: hls_generator.py).
+LOUDNORM_CORES = 1
+PACKAGING_CORES = 1
+THUMBNAIL_CORES = 2
+AUDIO_CORES = 1
 
 
-def _sanitize_filename(name: str) -> str:
-    """Convert a channel name to a safe filename (max 80 chars)."""
-    safe = re.sub(r'[^\w\-]', '_', name.strip())
-    return safe[:80] or "channel"
-
-
-def _clog(log_path: str, level: str, msg: str):
-    """Write msg to both the root logger and the channel log file."""
-    getattr(logging, level.lower(), logging.info)(msg)
-    try:
-        with open(log_path, "a", errors="replace") as _f:
-            _f.write(f"{datetime.utcnow().isoformat()} [{level.upper()}] {msg}\n")
-    except Exception:
-        pass
+class JobFailed(RuntimeError):
+    def __init__(self, message: str, stage: Optional[str] = None):
+        super().__init__(message)
+        self.stage = stage
 
 
 # ----------------------------------------------------------------------------
-# ffprobe helpers
+# Registry
 # ----------------------------------------------------------------------------
-def _get_video_info(input_url: str) -> dict:
-    """Return {'duration': float, 'fps': Fraction} using a single ffprobe call."""
-    cmd = [
-        get_settings().ffprobe_path, "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=avg_frame_rate", "-show_entries", "format=duration",
-        "-of", "json", input_url,
-    ]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        data = json.loads(result.stdout or "{}")
-        dur_str = data.get("format", {}).get("duration")
-        duration = float(dur_str) if dur_str else 0.0
-        fr_str = "25/1"
-        streams = data.get("streams", [])
-        if streams:
-            fr_str = streams[0].get("avg_frame_rate", "25/1")
-        fps = Fraction(fr_str) if fr_str and fr_str != "0/0" else Fraction(25, 1)
-        return {"duration": duration, "fps": fps}
-    except Exception as e:
-        logging.warning(f"ffprobe video info failed: {e}; defaulting to 25fps")
-        return {"duration": 0.0, "fps": Fraction(25, 1)}
+_jobs: Dict[str, "VodJob"] = {}
+_jobs_lock = threading.Lock()
+_executor = ThreadPoolExecutor(max_workers=max(1, get_settings().max_vod_jobs),
+                               thread_name_prefix="vod")
+_legacy_log_paths: Dict[str, str] = {}
 
 
-# ----------------------------------------------------------------------------
-# Clip helpers
-# ----------------------------------------------------------------------------
-def _normalize_clips(clips: list, fps: Fraction, total_duration: float) -> List[Tuple[float, float]]:
-    """Convert UI clips (SMPTE timecodes) to (start_sec, end_sec) source windows.
+def job_log_dir(job_id: str) -> Path:
+    safe = re.sub(r"[^\w\-]", "_", job_id)[:64]
+    return Path(get_settings().log_dir) / "vod" / safe
 
-    If no clips are given, the whole video becomes a single clip — this unifies
-    the pipeline so every output is frame-precise.
-    """
-    fps_str = str(fps)
-    out = []
-    for clip in clips or []:
+
+class VodJob:
+    """In-memory state of one queued or running job."""
+
+    def __init__(self, job_id: str, config: dict, update: Optional[Callable] = None):
+        self.job_id = job_id
+        self.config = config
+        self.name = config.get("name") or job_id
+        self._update = update
+        self.status = "PENDING"
+        self.stage = "QUEUED"
+        self.progress = 0.0
+        self.cancel_event = threading.Event()
+        self.abort_event = threading.Event()        # a sibling task failed
+        self.created_at = datetime.utcnow().isoformat()
+        self.started_at: Optional[str] = None
+        self.log_dir = job_log_dir(job_id)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.job_log = str(self.log_dir / "job.log")
+        self.error_log = str(self.log_dir / "error.log")
+        self.ffmpeg_log = str(self.log_dir / "ffmpeg.log")
+        self.current_pids: set = set()
+        self._progress_lock = threading.Lock()
+        self._last_sync = 0.0
+
+    # -- logging -----------------------------------------------------------
+    def log(self, msg: str, level: str = "INFO") -> None:
+        getattr(logging, level.lower(), logging.info)(f"[VOD:{self.name}] {msg}")
+        line = f"{datetime.utcnow().isoformat(timespec='milliseconds')} [{level}] {msg}\n"
+        for path in ((self.job_log, self.error_log) if level in ("WARNING", "ERROR")
+                     else (self.job_log,)):
+            try:
+                with open(path, "a", errors="replace") as f:
+                    f.write(line)
+            except OSError:
+                pass
+
+    # -- state -------------------------------------------------------------
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def should_stop(self) -> bool:
+        return self.cancel_event.is_set() or self.abort_event.is_set()
+
+    def set_stage(self, stage: str) -> None:
+        self.stage = stage
+        base, _span = STAGES[stage]
+        with self._progress_lock:
+            self.progress = max(self.progress, float(base))
+        self.log(f"Stage: {stage}")
+        self.persist(stage=stage, progress_pct=int(self.progress))
+
+    def advance(self, fraction: float) -> None:
+        base, span = STAGES.get(self.stage, (0, 0))
+        value = min(99.0, base + span * max(0.0, min(1.0, fraction)))
+        with self._progress_lock:
+            if value > self.progress:
+                self.progress = value
+        import time
+        now = time.monotonic()
+        if now - self._last_sync >= 5:
+            self._last_sync = now
+            self.persist(progress_pct=int(self.progress))
+
+    def persist(self, **fields) -> None:
+        if self._update:
+            try:
+                self._update(self.job_id, **fields)
+            except Exception as e:     # the DB must never break an encode
+                logging.warning(f"[VOD:{self.name}] state update failed: {e}")
+
+    def raise_if_cancelled(self) -> None:
+        if self.cancelled:
+            raise Cancelled("cancelled")
+
+    def run_ffmpeg(self, cmd: List[str], label: str, expected_seconds: float = 0.0,
+                   on_progress=None, cwd: Optional[str] = None, check: bool = True) -> str:
+        def started(proc):
+            self.current_pids.add(proc.pid)
         try:
-            s = float(time_utils.timecode_to_seconds(clip["start_timecode"], fps_str))
-            e = float(time_utils.timecode_to_seconds(clip["end_timecode"], fps_str))
-        except Exception as ex:
-            logging.warning(f"Skipping invalid clip {clip}: {ex}")
-            continue
-        if e > s:
-            out.append((s, e))
-    if not out:
-        end = total_duration if total_duration > 0 else None
-        if end is None:
-            # Unknown duration; let ffmpeg read to EOF via a single open-ended clip.
-            out.append((0.0, 0.0))
+            return ffmpeg_runner.run(cmd, label=label, ffmpeg_log=self.ffmpeg_log,
+                                     should_cancel=self.should_stop, on_progress=on_progress,
+                                     expected_seconds=expected_seconds, cwd=cwd,
+                                     on_start=started, check=check)
+        finally:
+            self.current_pids.clear()
+
+
+# ----------------------------------------------------------------------------
+# Public API
+# ----------------------------------------------------------------------------
+def queued_count() -> int:
+    with _jobs_lock:
+        return sum(1 for j in _jobs.values() if j.status == "PENDING")
+
+
+def running_count() -> int:
+    with _jobs_lock:
+        return sum(1 for j in _jobs.values() if j.status == "RUNNING")
+
+
+def submit_vod_job(job_config: dict, update: Optional[Callable] = None) -> dict:
+    """Queue a job. `update(job_id, **fields)` persists status/stage/progress/... changes.
+
+    The caller saves the job row (status PENDING) BEFORE calling this, so no state update
+    can arrive for a row that does not exist yet."""
+    job_id = job_config.get("job_id") or str(uuid.uuid4())
+    job_config["job_id"] = job_id
+    job = VodJob(job_id, job_config, update)
+    with _jobs_lock:
+        _jobs[job_id] = job
+    job.log(f"Queued VOD job {job.name} ({job_id})")
+    _executor.submit(_run_job, job)
+    return {"success": True, "job_id": job_id, "status": "PENDING",
+            "playback_url": build_playback_url(job_config)}
+
+
+# Backwards-compatible name used by older callers/tests.
+def start_vod_job(job_config: dict, db_update_callback=None) -> dict:
+    def update(job_id, **fields):
+        if db_update_callback and "status" in fields:
+            db_update_callback(job_id, fields["status"], None, fields.get("error_message"))
+    return submit_vod_job(job_config, update)
+
+
+def stop_vod_job(job_id: str, db_update_callback=None) -> dict:
+    job = _jobs.get(job_id)
+    if not job:
+        return {"success": False, "error": "Job not found or already finished"}
+    job.cancel_event.set()
+    job.log("Cancel requested")
+    if job.status == "PENDING":
+        # The worker that picks it up exits at once; report it now.
+        job.status = "CANCELLED"
+        job.persist(status="CANCELLED", completed_at=datetime.utcnow())
+    return {"success": True, "message": "Cancel requested"}
+
+
+def get_vod_job_status(job_id: str) -> dict:
+    job = _jobs.get(job_id)
+    if not job:
+        return {"job_id": job_id, "status": "NOT_FOUND"}
+    return {"job_id": job_id, "status": job.status, "stage": job.stage,
+            "started_at": job.started_at, "pid": next(iter(job.current_pids), None),
+            "progress_pct": 100 if job.status == "COMPLETED" else int(job.progress)}
+
+
+def list_active_vod_jobs() -> list:
+    with _jobs_lock:
+        return [{"job_id": j.job_id, "status": j.status, "stage": j.stage, "name": j.name,
+                 "started_at": j.started_at} for j in _jobs.values()]
+
+
+LOG_TYPES = ("job", "error", "ffmpeg")
+
+
+def get_vod_job_logs(job_id: str, tail: int = 100, log_type: str = "job") -> str:
+    log_type = log_type if log_type in LOG_TYPES else "job"
+    path = job_log_dir(job_id) / f"{log_type}.log"
+    if not path.exists():
+        legacy = _legacy_log_paths.get(job_id)
+        if log_type == "job" and legacy and os.path.exists(legacy):
+            path = Path(legacy)
         else:
-            out.append((0.0, end))
+            return ""
+    try:
+        with open(path, "r", errors="replace") as f:
+            lines = f.readlines()
+        return "".join(lines[-tail:])
+    except OSError:
+        return ""
+
+
+def build_playback_url(job_config: dict) -> str:
+    dest = (job_config.get("output_destination") or "LOCAL").upper()
+    master = job_config.get("master_filename", "master")
+    ext = "mp4" if (job_config.get("output_type") or "HLS").upper() == "MP4" else "m3u8"
+    if dest == "S3":
+        url = s3_playback_url(job_config, master, job_config.get("name", ""))
+        return url[: -len(".m3u8")] + ".mp4" if ext == "mp4" else url
+    local = job_config.get("local_path") or "/tmp/output"
+    return f"file://{local}/{master}.{ext}"
+
+
+_build_playback_url = build_playback_url
+
+
+# ----------------------------------------------------------------------------
+# Worker
+# ----------------------------------------------------------------------------
+def _run_job(job: VodJob) -> None:
+    s = get_settings()
+    if job.cancelled:
+        job.status = "CANCELLED"
+        job.persist(status="CANCELLED", completed_at=datetime.utcnow())
+        _forget(job)
+        return
+    job.status = "RUNNING"
+    job.started_at = datetime.utcnow().isoformat()
+    job.persist(status="RUNNING", started_at=datetime.utcnow(), stage="FETCHING_INPUT")
+    job.log(f"Started (worker {threading.current_thread().name})")
+
+    s.work_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix=f"vod_{job.job_id[:8]}_", dir=str(s.work_dir))
+    reservation = None
+    status, error, error_stage, retained = "FAILED", "", None, None
+    ctx = {"tmp_dir": tmp_dir, "output_dir": os.path.join(tmp_dir, "output")}
+    os.makedirs(ctx["output_dir"], exist_ok=True)
+    try:
+        reservation = _pipeline(job, ctx)
+        status = "COMPLETED"
+    except Cancelled:
+        status = "CANCELLED"
+    except S3UploadError as e:
+        error, error_stage = str(e), "UPLOADING"
+        retained = _retain_package(job, ctx)
+        if retained:
+            error += ("\nThe finished package was kept on the server so the upload can be "
+                      "retried without transcoding again (Jobs → Retry upload).")
+    except (JobFailed, FFmpegError, media.ResolveError, ValueError) as e:
+        if job.cancelled:
+            status = "CANCELLED"
+        else:
+            error, error_stage = str(e), getattr(e, "stage", None) or job.stage
+    except Exception as e:
+        if job.cancelled:
+            status = "CANCELLED"
+        else:
+            error, error_stage = f"{type(e).__name__}: {e}", job.stage
+            job.log(traceback.format_exc(), "ERROR")
+    finally:
+        if reservation is not None:
+            reservation.release()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if status == "FAILED":
+        error = error[-8000:]
+        job.log(f"FAILED at {error_stage}: {error}", "ERROR")
+    job.log(f"--- Transcoder: Status {status} ---")
+    job.status = status
+    fields = {"status": status, "completed_at": datetime.utcnow(),
+              "progress_pct": 100 if status == "COMPLETED" else int(job.progress)}
+    if status == "COMPLETED":
+        fields["stage"] = "DONE"
+    if status == "FAILED":
+        fields.update(error_message=error, error_stage=error_stage, retained_path=retained)
+    job.persist(**fields)
+    if status == "FAILED":
+        _send_failure_webhook(job, error, error_stage)
+    _forget(job)
+
+
+def _forget(job: VodJob) -> None:
+    with _jobs_lock:
+        _jobs.pop(job.job_id, None)
+
+
+def _retain_package(job: VodJob, ctx: dict) -> Optional[str]:
+    """Move a finished package whose upload failed out of the work directory, so the upload
+    can be retried without transcoding again."""
+    src = ctx.get("output_dir")
+    if not src or not os.path.isdir(src) or not os.listdir(src):
+        return None
+    dest = Path(get_settings().retained_dir) / job.job_id
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(dest, ignore_errors=True)
+        shutil.move(src, str(dest))
+        job.log(f"Package kept for a retry at {dest}")
+        return str(dest)
+    except OSError as e:
+        job.log(f"Could not keep the package for a retry: {e}", "WARNING")
+        return None
+
+
+def _send_failure_webhook(job: VodJob, error: str, stage: Optional[str]) -> None:
+    url = get_settings().alert_webhook_url
+    if not url:
+        return
+
+    def post():
+        try:
+            import requests
+            requests.post(url, json={
+                "event": "vod_job_failed", "job_id": job.job_id, "name": job.name,
+                "status": "FAILED", "error_stage": stage, "error": error[-2000:],
+                "environment": get_settings().env,
+                "finished_at": datetime.utcnow().isoformat() + "Z"}, timeout=10)
+        except Exception as e:
+            logging.warning(f"Failure webhook could not be delivered: {e}")
+    threading.Thread(target=post, daemon=True).start()
+
+
+# ----------------------------------------------------------------------------
+# The pipeline
+# ----------------------------------------------------------------------------
+def _job_options(cfg: dict) -> dict:
+    o = dict(cfg.get("options") or {})
+    # Top-level keys win (the API accepts both shapes).
+    for k in ("deinterlace", "aspect_mode", "output_aspect", "color", "audio_sample_rate",
+              "audio_channels", "loudnorm_enabled", "loudnorm_i", "loudnorm_lra", "loudnorm_tp",
+              "thumbnails_enabled", "scte35_pid_in_pmt", "scte35_pid"):
+        if k in cfg:
+            o[k] = cfg[k]
+    return o
+
+
+def _pipeline(job: VodJob, ctx: dict):
+    s = get_settings()
+    cfg = job.config
+    opts = _job_options(cfg)
+    tmp_dir, output_dir = ctx["tmp_dir"], ctx["output_dir"]
+    output_type = (cfg.get("output_type") or "HLS").upper()
+    dest = (cfg.get("output_destination") or "LOCAL").upper()
+    segment_length = float(cfg.get("segment_length") or 6)
+    master_name = cfg.get("master_filename") or "master"
+    variants_in = list(cfg.get("variants") or [])
+    if not variants_in:
+        raise JobFailed("No output variants specified", "VALIDATION")
+
+    # 1. FETCHING_INPUT --------------------------------------------------------
+    job.set_stage("FETCHING_INPUT")
+    input_url = cfg["input_url"].strip()
+    sub_url = (cfg.get("subtitle_url") or "").strip() or None
+    reservation = None
+    if input_url.lower().startswith("s3://"):
+        try:
+            size = s3_object_size(input_url)
+        except Exception as e:
+            raise JobFailed(f"Cannot read the S3 input {input_url}: {e}", "FETCHING_INPUT")
+        reservation = _reserve_disk(job, tmp_dir, size)
+        local = os.path.join(tmp_dir, "input", os.path.basename(input_url.split("?")[0]) or "input")
+        try:
+            download_s3_object(input_url, local, should_cancel=job.should_stop, log=job.log)
+        except Exception as e:
+            job.raise_if_cancelled()
+            raise JobFailed(f"Download of {input_url} failed: {e}", "FETCHING_INPUT")
+        input_url = local
+    if sub_url and sub_url.lower().startswith("s3://"):
+        local_sub = os.path.join(tmp_dir, "input", "sub_" + os.path.basename(sub_url))
+        try:
+            download_s3_object(sub_url, local_sub, should_cancel=job.should_stop, log=job.log)
+        except Exception as e:
+            job.raise_if_cancelled()
+            raise JobFailed(f"Download of the subtitle {sub_url} failed: {e}", "FETCHING_INPUT")
+        sub_url = local_sub
+    job.raise_if_cancelled()
+
+    # 2. PROBING ----------------------------------------------------------------
+    job.set_stage("PROBING")
+    try:
+        probe = media.probe_media(input_url)
+    except media.ResolveError as e:
+        raise JobFailed(f"Could not probe the input: {e}", "PROBING")
+    if not probe.get("has_video"):
+        raise JobFailed("The input has no video stream.", "PROBING")
+    if not probe.get("fps"):
+        raise JobFailed("The input's frame rate could not be read.", "PROBING")
+    if (probe.get("duration") or 0) <= 0:
+        raise JobFailed("The input's duration could not be read (ffprobe reported none).",
+                        "PROBING")
+    src_fps: Fraction = probe["fps"]
+    job.log(f"Source: {media.describe_source(probe)}; duration {probe['duration']:.3f}s; "
+            f"fps {probe.get('fps_raw')} -> {media.fps_str(src_fps)}")
+    if reservation is None:
+        est = probe.get("size_bytes") or int((probe.get("bit_rate") or 0) / 8
+                                             * (probe.get("duration") or 0))
+        reservation = _reserve_disk(job, tmp_dir, est)
+
+    try:
+        rungs = media.resolve_variants(variants_in, opts, probe, segment_length)
+    except media.ResolveError as e:
+        raise JobFailed(str(e), "PROBING")
+    # Highest resolution first: the top rung is the reference for subtitles and ad markers.
+    rungs.sort(key=lambda r: (int(r["height"]), int(r.get("video_bitrate") or 0)), reverse=True)
+    audio = media.resolve_audio(opts, probe, variants_in)
+    has_audio = bool(probe.get("has_audio"))
+    deint = media.should_deinterlace(opts.get("deinterlace", "auto"), probe)
+    aspect_mode = opts.get("aspect_mode") or "pad"
+    resolved = {
+        "source": {k: (str(v) if isinstance(v, Fraction) else v) for k, v in probe.items()},
+        "deinterlace": deint, "aspect_mode": aspect_mode, "audio": audio,
+        "rungs": [_rung_summary(r) for r in rungs],
+    }
+    job.log("Resolved parameters: " + json.dumps(resolved["rungs"]))
+    job.log(f"Deinterlace: {'yes' if deint else 'no'} (mode {opts.get('deinterlace', 'auto')}, "
+            f"source {'interlaced' if probe.get('is_interlaced') else 'progressive' if probe.get('is_interlaced') is False else 'unknown'})")
+    job.persist(resolved_json=json.dumps(resolved))
+
+    # Clips (source timeline, exact) --------------------------------------------
+    clips = _clips_from_config(cfg.get("clips") or [], src_fps, probe["duration"])
+    whole_file = clips is None
+    if whole_file:
+        clips = [(Fraction(0), Fraction(probe["duration"]).limit_denominator(1000000))]
+    clip_durs = [ce - cs for cs, ce in clips]
+    total_duration = float(sum(clip_durs))
+    joins, acc = [], Fraction(0)
+    for d in clip_durs[:-1]:
+        acc += d
+        joins.append(float(acc))
+
+    # ESAM (needed now: cue points force keyframes in the encode) ---------------
+    esam_events: list = []
+    force_times: list = []
+    if cfg.get("esam_enabled") and cfg.get("esam_scc_xml"):
+        raw_events = parse_esam_scc_xml(cfg["esam_scc_xml"])
+        if raw_events:
+            prepared = prepare_esam_events(raw_events, [(float(a), float(b)) for a, b in clips],
+                                           src_fps)
+            esam_events = (prepared if whole_file else
+                           remap_esam_events_for_merged_clips(
+                               prepared, [(float(a), float(b)) for a, b in clips]))
+            force_times = esam_force_times(esam_events, [], src_fps, total_duration)
+            job.log(f"ESAM: {len(esam_events)} event(s); forced cuts at "
+                    f"{', '.join(f'{t:.3f}' for t in force_times) or 'none'}")
+        else:
+            job.log("ESAM enabled but the SCC XML has no usable ResponseSignal", "WARNING")
+
+    # 3. ANALYZING_AUDIO ---------------------------------------------------------
+    loudnorm = None
+    if has_audio and _truthy(opts.get("loudnorm_enabled")):
+        job.set_stage("ANALYZING_AUDIO")
+        loudnorm = _loudnorm_analysis(job, input_url, clips, whole_file, opts)
+
+    # 4. TRANSCODING -------------------------------------------------------------
+    job.set_stage("TRANSCODING")
+    clip_dir = os.path.join(tmp_dir, "clips")
+    os.makedirs(clip_dir, exist_ok=True)
+    audio_bitrates = sorted({int(r.get("audio_bitrate") or 128000) for r in rungs}, reverse=True) \
+        if has_audio else []
+    audio_codec = (rungs[0].get("audio_codec") or "aac") if has_audio else None
+    per_rung_clips, per_audio_clips = _transcode_clips(
+        job, input_url, clips, whole_file, rungs, cfg, deint, aspect_mode, audio,
+        audio_bitrates, audio_codec, loudnorm, force_times, clip_dir, src_fps)
+
+    # 5. MERGING -----------------------------------------------------------------
+    job.set_stage("MERGING")
+    merged_video, merged_audio = _merge(job, per_rung_clips, per_audio_clips, clip_dir)
+
+    def audio_for(r):
+        return merged_audio.get(int(r.get("audio_bitrate") or 128000)) if has_audio else None
+
+    if output_type == "MP4":
+        _package_mp4(job, rungs, merged_video, audio_for, output_dir, master_name)
+        job.set_stage("VALIDATING_OUTPUT")
+        _validate_mp4(job, output_dir, master_name, rungs, total_duration)
+        _finish_destination(job, cfg, dest, output_dir)
+        return reservation
+
+    # 6. PACKAGING_HLS -------------------------------------------------------------
+    job.set_stage("PACKAGING_HLS")
+    seg_times = _segment_times(clips, rungs[0], segment_length, force_times, whole_file,
+                               total_duration)
+    job.log(f"{len(seg_times)} segment cut time(s) computed")
+    budget = _cpu_budget()
+    for i, r in enumerate(rungs):
+        job.raise_if_cancelled()
+        with budget.acquire(PACKAGING_CORES, should_abort=job.should_stop):
+            if is_av1(r.get("video_codec", "")):
+                cmd = _fmp4_segment_cmd(merged_video[r["name"]], audio_for(r), r, segment_length)
+                job.run_ffmpeg(cmd, f"Package {r['name']} (fMP4)", cwd=output_dir)
+            else:
+                cmd = _ts_segment_cmd(merged_video[r["name"]], audio_for(r), r["name"],
+                                      output_dir, seg_times)
+                job.run_ffmpeg(cmd, f"Package {r['name']}")
+                if _normalize_variant_playlist(os.path.join(output_dir, f"variant_{r['name']}.m3u8"),
+                                               fix_first=True) is None:
+                    raise JobFailed(f"Packaging produced no segments for {r['name']}", "PACKAGING_HLS")
+        job.advance((i + 1) / len(rungs))
+
+    scte_pid = None
+    if _truthy(opts.get("scte35_pid_in_pmt", True)):
+        from ts_pmt import declare_in_segments, parse_pid
+        try:
+            scte_pid = parse_pid(opts.get("scte35_pid"))
+        except ValueError as e:
+            raise JobFailed(str(e), "PACKAGING_HLS")
+        ts_files = sorted(Path(output_dir).glob("segment_*.ts"))
+        if ts_files:
+            counts = declare_in_segments(ts_files, scte_pid, log=logging.getLogger("ts_pmt"))
+            job.log(f"SCTE-35 PID {scte_pid:#x} declared in the PMT: {counts}")
+        else:
+            scte_pid = None
+
+    top = rungs[0]
+    top_playlist = Path(output_dir) / f"variant_{top['name']}.m3u8"
+    _, video_segments, _ = parse_variant_segments(top_playlist)
+    top_is_av1 = is_av1(top.get("video_codec", ""))
+    mpegts_base = 0 if top_is_av1 else 126000
+    if video_segments and not top_is_av1:
+        mpegts_base = _first_pts_90k(os.path.join(output_dir, video_segments[0][2]))
+    job.log(f"Subtitle MPEGTS base = {mpegts_base}")
+
+    # 7. SUBTITLES -----------------------------------------------------------------
+    sub_lang = (cfg.get("subtitle_language") or "en").strip() or "en"
+    sub_playlist = None
+    if sub_url:
+        job.set_stage("SUBTITLES")
+        vtt_tmp = os.path.join(tmp_dir, f"source_{sub_lang}.vtt")
+        if not convert_subtitle_to_vtt(s.ffmpeg_path, sub_url, vtt_tmp):
+            raise JobFailed("The subtitle file could not be converted to WebVTT.", "SUBTITLES")
+        cues = parse_vtt_cues(Path(vtt_tmp))
+        merged = build_merged_timeline_cues(
+            cues, [] if whole_file else [(float(a), float(b)) for a, b in clips])
+        merged = merge_contiguous_cues(merged)
+        sub_playlist = segment_vtt_for_hls(merged, video_segments, output_dir, sub_lang,
+                                           mpegts_base_90k=mpegts_base)
+        if not sub_playlist:
+            raise JobFailed("Subtitle segmentation produced no playlist.", "SUBTITLES")
+        job.log(f"Subtitles: {len(merged)} cue(s) in {len(video_segments)} segment(s)")
+
+    # 8. MANIFEST ------------------------------------------------------------------
+    job.set_stage("MANIFEST")
+    _write_master_playlist(job, os.path.join(output_dir, f"{master_name}.m3u8"), rungs,
+                           merged_video, output_dir, sub_lang if sub_playlist else None, has_audio)
+
+    # 9. THUMBNAILS ----------------------------------------------------------------
+    thumbs = _truthy(opts.get("thumbnails_enabled"))
+    if thumbs:
+        job.set_stage("THUMBNAILS")
+        tdir = os.path.join(output_dir, "thumbnails")
+        os.makedirs(tdir, exist_ok=True)
+        with budget.acquire(THUMBNAIL_CORES, should_abort=job.should_stop):
+            job.run_ffmpeg([s.ffmpeg_path, "-y", "-hide_banner", "-i", merged_video[top["name"]],
+                            "-vf", "fps=1/10,scale=320:-2", "-q:v", "5",
+                            os.path.join(tdir, "thumb_%04d.jpg")], "Thumbnails")
+
+    # 10. AD_MARKERS ----------------------------------------------------------------
+    if esam_events:
+        job.set_stage("AD_MARKERS")
+        cnt = process_esam_on_output(output_dir, esam_events, sub_playlist,
+                                     mcc_xml=cfg.get("esam_mcc_xml"),
+                                     video_segments=video_segments)
+        job.log(f"Injected {cnt} ESAM marker line(s)")
+
+    # 11. VALIDATING_OUTPUT ----------------------------------------------------------
+    job.set_stage("VALIDATING_OUTPUT")
+    from package_validator import PackageInvalid, validate_package
+    try:
+        summary = validate_package(output_dir, f"{master_name}.m3u8", [r["name"] for r in rungs],
+                                   expected_duration=total_duration, hls_time=segment_length,
+                                   expect_thumbnails=thumbs, scte35_pid=scte_pid)
+    except PackageInvalid as e:
+        raise JobFailed(str(e), "VALIDATING_OUTPUT")
+    job.log("Package validated: " + json.dumps(summary["renditions"]))
+
+    _finish_destination(job, cfg, dest, output_dir)
+    return reservation
+
+
+def _finish_destination(job: VodJob, cfg: dict, dest: str, output_dir: str) -> None:
+    job.raise_if_cancelled()
+    if dest == "S3":
+        job.set_stage("UPLOADING")
+        bucket, prefix = effective_s3_location(cfg, job.name)
+        files = sum(len(f) for _, _, f in os.walk(output_dir)) or 1
+        done = {"n": 0}
+
+        def log(msg):
+            job.log(msg)
+            if msg.startswith("S3 publish:"):
+                done["n"] += 1
+                job.advance(done["n"] / 3)
+        res = publish_vod_package(output_dir, bucket, prefix, build_s3_client(),
+                                  threads=get_settings().s3_upload_threads,
+                                  should_cancel=job.should_stop, log=log)
+        job.log(f"S3 upload complete: {res['uploaded']} object(s) of {files} file(s)")
+    else:
+        target = (cfg.get("local_path") or "").strip()
+        if target:
+            _move_into(output_dir, target)
+            job.log(f"Package written to {target}")
+    job.set_stage("CLEANUP")
+
+
+def _move_into(src: str, dest: str) -> None:
+    """Move the finished package into the LOCAL destination (replacing same-named files).
+    Built in the work directory first, so a cancelled or failed job leaves nothing
+    half-written at the destination."""
+    os.makedirs(dest, exist_ok=True)
+    for name in os.listdir(src):
+        target = os.path.join(dest, name)
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target)
+        elif os.path.exists(target):
+            os.remove(target)
+        shutil.move(os.path.join(src, name), target)
+
+
+def retry_upload(job_id: str, cfg: dict, retained_path: str, update: Callable) -> None:
+    """Publish a package kept after a failed upload (runs in a worker thread)."""
+    job = VodJob(job_id, cfg, update)
+    with _jobs_lock:
+        _jobs[job_id] = job
+    job.status = "RUNNING"
+    job.stage = "UPLOADING"
+    job.progress = 90
+    job.persist(status="RUNNING", stage="UPLOADING", progress_pct=90, error_message=None,
+                error_stage=None, completed_at=None)
+
+    def work():
+        try:
+            bucket, prefix = effective_s3_location(cfg, job.name)
+            publish_vod_package(retained_path, bucket, prefix, build_s3_client(),
+                                threads=get_settings().s3_upload_threads,
+                                should_cancel=job.should_stop, log=job.log)
+            shutil.rmtree(retained_path, ignore_errors=True)
+            job.log("Retry upload complete")
+            job.persist(status="COMPLETED", stage="DONE", progress_pct=100,
+                        completed_at=datetime.utcnow(), retained_path=None)
+        except Exception as e:
+            st = "CANCELLED" if job.cancelled else "FAILED"
+            job.log(f"Retry upload failed: {e}", "ERROR")
+            job.persist(status=st, error_stage="UPLOADING", completed_at=datetime.utcnow(),
+                        error_message=f"{e}\nThe package is still kept; you can retry again.")
+        finally:
+            _forget(job)
+    _executor.submit(work)
+
+
+# ----------------------------------------------------------------------------
+# Helpers: resources
+# ----------------------------------------------------------------------------
+def _cpu_budget():
+    import cpu_budget
+    s = get_settings()
+    return cpu_budget.get_shared_budget(configured_budget=s.cpu_budget or None,
+                                        slot_dir=str(s.cpu_slot_dir))
+
+
+def _reserve_disk(job: VodJob, tmp_dir: str, source_bytes: int):
+    import disk_budget
+    s = get_settings()
+    need = int(max(0, source_bytes) * s.disk_space_factor)
+    try:
+        return disk_budget.reserve(s.work_dir, tmp_dir, need, label=job.job_id, log=job.log,
+                                   should_abort=job.should_stop,
+                                   max_wait_seconds=s.disk_wait_seconds,
+                                   min_free_bytes=s.min_free_disk_gb * 1024 ** 3)
+    except disk_budget.DiskWaitCancelled:
+        raise Cancelled("cancelled while waiting for disk space")
+    except disk_budget.DiskSpaceError as e:
+        raise JobFailed(str(e), "FETCHING_INPUT")
+
+
+def _truthy(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+def _rung_summary(r: dict) -> dict:
+    return {"name": r["name"], "width": r["width"], "height": r["height"],
+            "fps": media.fps_str(r["fps"]), "gop_frames": r["gop_frames"],
+            "codec": r.get("video_codec", "libx264"), "rate_control": r.get("rate_control", "cbr"),
+            "bitrate": r.get("video_bitrate"), "crf": r.get("crf"),
+            "pix_fmt": r["pix_fmt"], "color_range": r["color_range"],
+            "color_tags": list(r["color_tags"]) if r.get("color_tags") else None,
+            "audio_bitrate": r.get("audio_bitrate")}
+
+
+# ----------------------------------------------------------------------------
+# Helpers: clips
+# ----------------------------------------------------------------------------
+def _clips_from_config(clips: list, fps: Fraction, duration: float):
+    """[(start, end)] exact source seconds in playback order, or None for the whole file.
+    Invalid timecodes fail the job (they used to be skipped silently)."""
+    if not clips:
+        return None
+    out = []
+    for i, c in enumerate(clips):
+        try:
+            s = time_utils.timecode_to_seconds(c["start_timecode"], fps)
+            e = time_utils.timecode_to_seconds(c["end_timecode"], fps)
+        except (KeyError, ValueError) as ex:
+            raise JobFailed(f"Clip {i + 1}: {ex}", "VALIDATION")
+        if e <= s:
+            raise JobFailed(f"Clip {i + 1}: the end timecode is not after the start", "VALIDATION")
+        if duration and float(s) >= duration:
+            raise JobFailed(f"Clip {i + 1}: starts at {float(s):.3f}s, after the end of the "
+                            f"input ({duration:.3f}s)", "VALIDATION")
+        out.append((s, e))
     return out
 
 
-def _clip_gop_offset_seconds(start_sec: float, fps: Fraction, gop_frames: int) -> float:
-    """Frames to shift the first keyframe so the clip's GOPs align to the global
-    GOP grid (mirrors the reference clip_gop_offsets logic)."""
-    start_frame = int(round(start_sec * float(fps)))
-    offset_frames = (gop_frames - start_frame % gop_frames) % gop_frames
-    return offset_frames / float(fps)
-
-
-# ----------------------------------------------------------------------------
-# FFmpeg command builders
-# ----------------------------------------------------------------------------
-def _build_clip_command(input_url: str, clip_idx: int, start_sec: float, end_sec: float,
-                        variants: list, fps: Fraction, gop_frames: int, gop_offset: float,
-                        preset: str, tmp_dir: str, deinterlace: bool,
-                        use_open_ended: bool, ffmpeg_path: str) -> Tuple[list, dict, str]:
-    """Encode one clip into one MP4 per variant + one audio MP4 (single command).
-
-    Returns (cmd, {variant_name: video_path}, audio_path).
-    """
-    fps_str = f"{fps.numerator}/{fps.denominator}"
-    gop_dur = gop_frames / float(fps)  # exact segment duration, e.g. 180/(30000/1001)=6.006
-
-    cmd = [ffmpeg_path, "-y", "-hide_banner", "-thread_queue_size", "1024"]
-    # Input seeking (-ss/-t before -i) resets timestamps to 0 -> each clip starts
-    # with a fresh IDR, which is what produces clean splits at clip boundaries.
-    cmd += ["-ss", f"{start_sec:.3f}"]
-    if not use_open_ended:
-        cmd += ["-t", f"{max(0.0, end_sec - start_sec):.3f}"]
-    cmd += ["-i", input_url]
-
-    n = len(variants)
-    fc = [f"[0:v]split={n}{''.join(f'[v{i}]' for i in range(n))}"]
-    for i, v in enumerate(variants):
-        w, h = v["width"], v["height"]
-        deint = "yadif=mode=0:parity=auto:deint=1," if deinterlace else ""
-        fc.append(
-            f"[v{i}]{deint}scale=w={w}:h={h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}out]"
-        )
-    cmd += ["-filter_complex", "; ".join(fc)]
-
-    if gop_offset > 0.001:
-        force_kf = f"expr:gte(t,{gop_offset:.3f}+n_forced*{gop_dur:.3f})"
-    else:
-        force_kf = f"expr:gte(t,n_forced*{gop_dur:.3f})"
-
-    video_paths = {}
-    for i, v in enumerate(variants):
-        name = f"{v.get('height', 'v' + str(i))}p"
-        codec = v.get("video_codec", "libx264")
-        bitrate = int(v.get("video_bitrate", 2000000))
-        ref = int(v.get("reference_frames", 4))
-        profile = v.get("profile", "main")
-        level = v.get("level", "4.1")
-        out_path = os.path.join(tmp_dir, f"clip_{clip_idx:03d}_{name}.mp4")
-        video_paths[name] = out_path
-
-        cmd += ["-map", f"[v{i}out]", "-an"]
-        # keyint=gop, scenecut=0  -> keyframes ONLY at the forced GOP positions
-        #   (no scene-cut IDRs) so copy-segmentation yields uniform segments.
-        # repeat-headers=1        -> SPS/PPS before every IDR, so each TS segment
-        #   is independently decodable (fixes "non-existing SPS 0").
-        # open-gop=0              -> closed GOPs for clean HLS splits.
-        gop_struct = f"keyint={gop_frames}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
-        if is_av1(codec):
-            # AV1: no -profile/-level (encoder derives level); library-specific
-            # speed knob + keyint via av1_utils. -force_key_frames still applies
-            # at the ffmpeg layer so clip/GOP boundaries stay keyframe-aligned.
-            cmd += av1_video_args(codec, None, bitrate, gop_frames,
-                                  v.get("av1_preset"))
-            cmd += [
-                "-r", fps_str,
-                "-force_key_frames", force_kf,
-                "-pix_fmt", "yuv420p",
-                "-color_range", "tv",
-                "-avoid_negative_ts", "make_zero",
-                out_path,
-            ]
-        else:
-            cmd += ["-c:v", codec]
-            if codec == "libx264":
-                cmd += ["-x264-params",
-                        f"rc-lookahead=32:bframes=3:ref={ref}:nal-hrd=cbr:"
-                        f"bitrate={bitrate // 1000}:vbv-maxrate={bitrate // 1000}:vbv-bufsize={bitrate // 500}:"
-                        f"{gop_struct}",
-                        "-profile:v", profile, "-level:v", level]
-            elif codec == "libx265":
-                cmd += ["-x265-params",
-                        f"rc-lookahead=32:bframes=3:ref={ref}:"
-                        f"vbv-maxrate={bitrate // 1000}:vbv-bufsize={bitrate // 500}:"
-                        f"{gop_struct}",
-                        "-tag:v", "hvc1"]
-            cmd += [
-                "-b:v", str(bitrate),
-                "-r", fps_str,
-                "-preset", preset,
-                "-force_key_frames", force_kf,
-                "-pix_fmt", "yuv420p",
-                "-color_range", "tv",
-                "-avoid_negative_ts", "make_zero",
-                out_path,
-            ]
-
-    # Single shared audio track.
-    a = variants[0]
-    audio_path = os.path.join(tmp_dir, f"clip_{clip_idx:03d}_audio.mp4")
-    cmd += [
-        "-map", "0:a:0?", "-vn",
-        "-c:a", a.get("audio_codec", "aac"),
-        "-ar", str(a.get("sample_rate", 48000)),
-        "-b:a", str(a.get("audio_bitrate", 128000)),
-        "-avoid_negative_ts", "make_zero",
-        audio_path,
-    ]
-    return cmd, video_paths, audio_path
-
-
-def _build_concat_merge_command(clip_paths: list, out_path: str, tmp_dir: str,
-                                tag: str, ffmpeg_path: str) -> list:
-    """Concat (stream-copy) per-clip MP4s into one continuous file."""
-    list_path = os.path.join(tmp_dir, f"concat_{tag}.txt")
-    with open(list_path, "w") as f:
-        f.write("ffconcat version 1.0\n")
-        for p in clip_paths:
-            f.write(f"file '{os.path.abspath(p)}'\n")
-    return [
-        ffmpeg_path, "-y", "-hide_banner", "-safe", "0",
-        "-i", list_path, "-c", "copy", "-avoid_negative_ts", "make_zero", out_path,
-    ]
-
-
-def _compute_segment_times(clips_sec: list, fps: Fraction, gop_frames: int,
-                           use_open_ended: bool, total_duration: float) -> Tuple[list, float]:
-    """Compute explicit segment-cut times on the compacted output timeline.
-
-    Cuts are placed at:
-      * every clip boundary (so an ad break lands exactly between clips), and
-      * the per-clip GOP grid (clip_start + offset + k*gop_dur),
-    which are exactly the keyframes the per-clip encode produced. Feeding these
-    to the `segment` muxer with -c copy reproduces the reference layout: uniform
-    GOP segments plus short segments at the clip in/out points.
-
-    Returns (sorted_unique_times, total_output_duration).
-    """
-    gop_dur = gop_frames / float(fps)
-    clips = [(0.0, total_duration)] if use_open_ended else list(clips_sec)
+def _segment_times(clips, ref: dict, segment_length: float, force_times: list,
+                   whole_file: bool, total: float) -> List[float]:
+    """Exact cut times on the output timeline: each clip join, each clip's segment grid
+    (aligned to the source-absolute grid, as the forced keyframes are), and each ESAM
+    force time. Deduplicated within half a frame."""
+    fps = ref["fps"]
+    seg_frames = max(1, int(round(segment_length * float(fps))))
     times = []
-    cum = 0.0
-    for (cs, ce) in clips:
-        D = (ce - cs) if not use_open_ended else total_duration
-        if D <= 0:
-            continue
-        O = _clip_gop_offset_seconds(cs, fps, gop_frames)
-        if cum > 0.001:
-            times.append(round(cum, 6))  # clip boundary cut
-        t = O if O > 0.001 else gop_dur
-        while t < D - 0.001:
-            times.append(round(cum + t, 6))
-            t += gop_dur
-        cum += D
-
-    # Dedupe within a frame tolerance, keep sorted.
-    times.sort()
-    deduped = []
+    cum = Fraction(0)
+    for cs, ce in clips:
+        d = ce - cs
+        start_frame = int(round(cs * fps))
+        off = (seg_frames - start_frame % seg_frames) % seg_frames
+        if cum > 0:
+            times.append(cum)
+        k = off if off else seg_frames
+        while Fraction(k) / fps < d - Fraction(1, 1000):
+            times.append(cum + Fraction(k) / fps)
+            k += seg_frames
+        cum += d
+    times = sorted({round(float(t), 6) for t in times} | {round(t, 6) for t in force_times})
+    out = []
+    half = 0.5 / float(fps)
     for t in times:
-        if not deduped or (t - deduped[-1]) > (0.5 / float(fps)):
-            deduped.append(t)
-    return deduped, cum
+        if 0 < t < total - half and (not out or t - out[-1] > half):
+            out.append(t)
+    return out
 
 
-def _build_segment_command(merged_video: str, merged_audio: Optional[str], name: str,
-                           output_dir: str, segment_times: list, ffmpeg_path: str) -> list:
-    """Segment a merged variant at EXACT times with -c copy via the segment muxer
-    (the stock-FFmpeg equivalent of the reference's -hls_force_times)."""
-    cmd = [ffmpeg_path, "-y", "-hide_banner", "-i", merged_video]
-    if merged_audio and os.path.exists(merged_audio):
-        cmd += ["-i", merged_audio, "-map", "0:v:0", "-c:v", "copy", "-map", "1:a:0", "-c:a", "copy"]
+def _keyframe_expr(r: dict, clip_start: Fraction, clip_offset: float, clip_dur: float,
+                   segment_length: float, force_times: list) -> str:
+    """-force_key_frames expression on the rung's own frame numbers (n restarts at 0 in
+    every clip): the GOP grid and the segment grid, both aligned to the source-absolute
+    grid, plus every ESAM/force time inside the clip (AI-Transcoder: GOP grid +
+    -scte35_cue_points)."""
+    fps = r["fps"]
+    terms = []
+    start_frame = int(round(clip_start * fps))
+    for grid in sorted({r["gop_frames"], max(1, int(round(segment_length * float(fps))))}):
+        off = (grid - start_frame % grid) % grid
+        terms.append(f"eq(mod(n+{(grid - off) % grid},{grid}),0)")
+    for t in force_times:
+        rel = t - clip_offset
+        if 0.1 < rel < clip_dur - 0.5 / float(fps):
+            terms.append(f"eq(n,{math.ceil(rel * float(fps) - 1e-6)})")
+    return "expr:" + "+".join(terms)
+
+
+# ----------------------------------------------------------------------------
+# Helpers: encode
+# ----------------------------------------------------------------------------
+def _rate_control_args(r: dict) -> Tuple[List[str], str]:
+    """(ffmpeg args, x26x-params fragment) for the rung's rate control."""
+    mode = (r.get("rate_control") or "cbr").lower()
+    br = int(r.get("video_bitrate") or 0)
+    maxrate = int(r.get("maxrate") or 0) or br
+    bufsize = int(r.get("bufsize") or 0) or 2 * maxrate
+    codec = r.get("video_codec", "libx264")
+    if mode == "crf":
+        crf = r.get("crf")
+        if crf in (None, ""):
+            raise JobFailed(f"Rung {r['name']}: CRF mode needs a CRF value", "VALIDATION")
+        params = []
+        if maxrate:
+            params = [f"vbv-maxrate={maxrate // 1000}", f"vbv-bufsize={bufsize // 1000}"]
+        return ["-crf", str(crf)], ":".join(params)
+    if not br:
+        raise JobFailed(f"Rung {r['name']}: a video bitrate is required", "VALIDATION")
+    if codec == "libx264":
+        params = ["nal-hrd=cbr", f"vbv-maxrate={maxrate // 1000}", f"vbv-bufsize={bufsize // 1000}"]
+    else:   # libx265
+        params = [f"vbv-maxrate={maxrate // 1000}", f"vbv-bufsize={bufsize // 1000}", "hrd=1",
+                  "strict-cbr=1"]
+    return ["-b:v", str(br)], ":".join(params)
+
+
+_SAFE_PARAMS = re.compile(r"^[A-Za-z0-9_=:.,+\-/]*$")
+
+
+def _video_output_args(r: dict, preset: str, kf_expr: str, frames: Optional[int]) -> List[str]:
+    codec = r.get("video_codec", "libx264")
+    args: List[str] = ["-an", "-dn", "-sn"]
+    if is_av1(codec):
+        args += av1_video_args(codec, None, int(r.get("video_bitrate") or 2000000),
+                               r["gop_frames"], r.get("av1_preset"))
+    else:
+        rc_args, rc_params = _rate_control_args(r)
+        gop = r["gop_frames"]
+        base = [f"rc-lookahead={int(r.get('rc_lookahead') or 32)}",
+                f"bframes={int(r.get('bframes') if r.get('bframes') not in (None, '') else 3)}",
+                f"ref={int(r.get('reference_frames') or 4)}", rc_params,
+                f"keyint={gop}", "min-keyint=1", "scenecut=0", "open-gop=0", "repeat-headers=1"]
+        level = r.get("level")
+        if level not in (None, "", "auto"):
+            base.append(f"level={level}" if codec == "libx264" else f"level-idc={level}")
+        extra = (r.get("extra_params") or "").strip().strip(":")
+        if extra:
+            if not _SAFE_PARAMS.match(extra):
+                raise JobFailed(f"Rung {r['name']}: extra encoder params contain characters "
+                                f"that are not allowed", "VALIDATION")
+            base.append(extra)
+        params = ":".join(p for p in base if p)
+        prof = r.get("profile")
+        if "10" in r["pix_fmt"] and str(prof or "").lower() in ("main", "high", "baseline"):
+            prof = "main10" if codec == "libx265" else "high10"   # follow-source 10-bit input
+        r = dict(r, profile=prof)
+        if codec == "libx265":
+            args += ["-tag:v", "hvc1", "-c:v", "libx265", "-x265-params", params]
+            prof = r.get("profile")
+            if prof not in (None, "", "auto"):
+                args += ["-profile:v", str(prof)]
+        else:
+            args += ["-c:v", codec]
+            if codec == "libx264":
+                args += ["-x264-params", params]
+                prof = r.get("profile")
+                if prof not in (None, "", "auto"):
+                    args += ["-profile:v", str(prof)]
+        args += rc_args + ["-a53cc", "0", "-preset", str(r.get("preset") or preset)]
+    threads = int(r.get("threads") or 0)
+    if threads > 0:
+        args += ["-threads:v", str(threads)]
+    args += ["-pix_fmt", r["pix_fmt"], "-color_range", r["color_range"]]
+    if r.get("color_tags"):
+        prim, trc, spc = r["color_tags"]
+        if prim:
+            args += ["-color_primaries", prim]
+        if trc:
+            args += ["-color_trc", trc]
+        if spc:
+            args += ["-colorspace", spc]
+    args += ["-force_key_frames", kf_expr, "-avoid_negative_ts", "make_zero"]
+    if frames:
+        args += ["-frames:v", str(frames)]
+    return args
+
+
+def _rung_cost(r: dict) -> int:
+    t = int(r.get("threads") or 0)
+    if t <= 0:
+        px = int(r["width"]) * int(r["height"])
+        t = 8 if px >= 1920 * 1080 else 4 if px >= 1280 * 720 else 2
+    return max(1, t)
+
+
+def _video_clip_cmd(job: VodJob, input_url: str, idx: int, clip, whole_file: bool, rungs,
+                    cfg, deint: bool, aspect_mode: str, force_times, clip_offset: float,
+                    clip_dir: str, src_fps: Fraction) -> Tuple[List[str], Dict[str, str]]:
+    s = get_settings()
+    cs, ce = clip
+    cut = media.clip_cut_args(cs, ce, src_fps, "video")
+    cmd = [s.ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-thread_queue_size", "1024"]
+    if not whole_file:
+        cmd += ["-ss", cut["ss"], "-t", cut["t"]]
+    cmd += ["-i", input_url]
+    n = len(rungs)
+    shared_deint = deint      # one yadif before the split (every rung deinterlaces)
+    head = f"[0:v]{media.YADIF + ',' if shared_deint else ''}split={n}" + \
+        "".join(f"[v{i}]" for i in range(n))
+    chains = [head]
+    for i, r in enumerate(rungs):
+        chains.append(f"[v{i}]{media.filter_for_rung(r, aspect_mode)}[vo{i}]")
+    cmd += ["-filter_complex", ";".join(chains)]
+    paths = {}
+    clip_dur = float(ce - cs)
+    preset = cfg.get("preset") or "medium"
+    for i, r in enumerate(rungs):
+        out = os.path.join(clip_dir, f"clip_{idx:03d}_{r['name']}.mp4")
+        paths[r["name"]] = out
+        frames = None
+        if not whole_file and cut["frames"]:
+            frames = max(1, int(round(Fraction(cut["frames"]) / src_fps * r["fps"])))
+        kf = _keyframe_expr(r, cs, clip_offset, clip_dur, float(cfg.get("segment_length") or 6),
+                            force_times)
+        cmd += ["-map", f"[vo{i}]"] + _video_output_args(r, preset, kf, frames) + [out]
+    return cmd, paths
+
+
+def _audio_clip_cmd(input_url: str, idx: int, clip, whole_file: bool, bitrates: List[int],
+                    codec: str, audio: dict, loudnorm: Optional[str], clip_dir: str,
+                    src_fps: Fraction) -> Tuple[List[str], Dict[int, str]]:
+    s = get_settings()
+    cs, ce = clip
+    cut = media.clip_cut_args(cs, ce, src_fps, "audio")
+    cmd = [s.ffmpeg_path, "-y", "-hide_banner", "-nostdin"]
+    if not whole_file:
+        cmd += ["-ss", cut["ss"], "-t", cut["t"]]
+    cmd += ["-i", input_url]
+    paths = {}
+    for br in bitrates:
+        out = os.path.join(clip_dir, f"clip_{idx:03d}_audio_{br // 1000}k.mp4")
+        paths[br] = out
+        cmd += ["-map", "0:a:0", "-vn", "-sn", "-dn"]
+        if loudnorm:
+            cmd += ["-af", loudnorm]
+        cmd += ["-c:a", codec or "aac"]
+        if audio.get("sample_rate"):
+            cmd += ["-ar", str(audio["sample_rate"])]
+        if audio.get("channels"):
+            cmd += ["-ac", str(audio["channels"])]
+        cmd += ["-b:a", str(br), "-avoid_negative_ts", "make_zero", out]
+    return cmd, paths
+
+
+def _transcode_clips(job, input_url, clips, whole_file, rungs, cfg, deint, aspect_mode, audio,
+                     audio_bitrates, audio_codec, loudnorm, force_times, clip_dir, src_fps):
+    """Encode every clip (one video command per clip, all rungs via split; one audio command
+    per clip, one output per distinct bitrate) in parallel under the CPU budget: video
+    before audio, longest clip first. The first failure stops the rest."""
+    budget = _cpu_budget()
+    offsets, acc = [], Fraction(0)
+    for cs, ce in clips:
+        offsets.append(float(acc))
+        acc += ce - cs
+    total = float(acc) or 1.0
+    video_cost = budget.clamp(media.ceil_div(sum(_rung_cost(r) for r in rungs), 2))
+    tasks = []
+    for idx, clip in enumerate(clips):
+        dur = float(clip[1] - clip[0])
+        cmd, vpaths = _video_clip_cmd(job, input_url, idx, clip, whole_file, rungs, cfg, deint,
+                                      aspect_mode, force_times, offsets[idx], clip_dir, src_fps)
+        tasks.append(("video", idx, dur, video_cost, cmd, vpaths))
+        if audio_bitrates:
+            acmd, apaths = _audio_clip_cmd(input_url, idx, clip, whole_file, audio_bitrates,
+                                           audio_codec, audio, loudnorm, clip_dir, src_fps)
+            tasks.append(("audio", idx, dur, AUDIO_CORES, acmd, apaths))
+    tasks.sort(key=lambda t: (t[0] != "video", -t[2]))
+    job.log(f"Transcoding {len(clips)} clip(s): {len(tasks)} task(s), video cost "
+            f"{video_cost} core(s) of a {budget.budget}-core budget")
+
+    progress = {i: 0.0 for i in range(len(clips))}
+    plock = threading.Lock()
+
+    def report(idx, frac):
+        with plock:
+            progress[idx] = max(progress[idx], frac)
+            done = sum(progress[i] * float(clips[i][1] - clips[i][0]) for i in progress)
+        job.advance(done / total)
+
+    def run(task):
+        kind, idx, dur, cost, cmd, paths = task
+        lease = budget.acquire(cost, should_abort=job.should_stop)
+        try:
+            label = f"Encode clip {idx + 1}/{len(clips)} {kind}"
+            job.run_ffmpeg(cmd, label, expected_seconds=dur,
+                           on_progress=(lambda f, i=idx: report(i, f)) if kind == "video" else None)
+            if kind == "video":
+                report(idx, 1.0)
+        finally:
+            lease.release()
+        return task
+
+    import cpu_budget
+    errors = []
+    with ThreadPoolExecutor(max_workers=max(1, len(tasks)), thread_name_prefix="clip") as pool:
+        futures = [pool.submit(run, t) for t in tasks]
+        for fut in futures:
+            try:
+                fut.result()
+            except (Cancelled, cpu_budget.BudgetAcquireAborted) as e:
+                errors.append(e)
+            except Exception as e:
+                errors.append(e)
+                job.abort_event.set()      # stop the sibling encodes
+    job.abort_event.clear()
+    job.raise_if_cancelled()
+    real = [e for e in errors if not isinstance(e, (Cancelled, cpu_budget.BudgetAcquireAborted))]
+    if real:
+        raise real[0]
+
+    per_rung = {r["name"]: [] for r in rungs}
+    per_audio = {br: [] for br in audio_bitrates}
+    for kind, idx, _d, _c, _cmd, paths in sorted(tasks, key=lambda t: t[1]):
+        for k, p in paths.items():
+            if not os.path.exists(p) or os.path.getsize(p) == 0:
+                raise JobFailed(f"Clip {idx + 1} produced no {kind} output ({os.path.basename(p)})",
+                                "TRANSCODING")
+            (per_rung if kind == "video" else per_audio)[k].append(p)
+    return per_rung, per_audio
+
+
+def _loudnorm_analysis(job: VodJob, input_url, clips, whole_file, opts) -> Optional[str]:
+    """Pass 1 of EBU R128 loudnorm over the span the job uses. Returns the pass-2 filter,
+    or None when the analysis fails (normalisation is then skipped, as AI-Transcoder)."""
+    s = get_settings()
+    i_t = float(opts.get("loudnorm_i", -23.0))
+    lra_t = float(opts.get("loudnorm_lra", 7.0))
+    tp_t = float(opts.get("loudnorm_tp", -2.0))
+    cmd = [s.ffmpeg_path, "-y", "-hide_banner", "-nostdin"]
+    if not whole_file:
+        start = min(c[0] for c in clips)
+        end = max(c[1] for c in clips)
+        cmd += ["-ss", f"{float(start):.6f}", "-t", f"{float(end - start):.6f}"]
+    cmd += ["-i", input_url, "-vn", "-af",
+            f"loudnorm=I={i_t}:LRA={lra_t}:TP={tp_t}:print_format=json", "-f", "null", "-"]
+    try:
+        with _cpu_budget().acquire(LOUDNORM_CORES, should_abort=job.should_stop):
+            out = job.run_ffmpeg(cmd, "Loudnorm analysis")
+        m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", out, re.S)
+        data = json.loads(m.group(0)) if m else None
+    except Cancelled:
+        raise
+    except Exception as e:
+        job.log(f"Loudnorm analysis failed ({e}); continuing without normalisation", "WARNING")
+        return None
+    if not data:
+        job.log("Loudnorm analysis printed no measurement; continuing without it", "WARNING")
+        return None
+    job.log(f"Loudnorm measured: I={data['input_i']} LRA={data['input_lra']} "
+            f"TP={data['input_tp']} offset={data['target_offset']}")
+    return (f"loudnorm=I={i_t}:LRA={lra_t}:TP={tp_t}:measured_I={data['input_i']}:"
+            f"measured_LRA={data['input_lra']}:measured_TP={data['input_tp']}:"
+            f"measured_thresh={data['input_thresh']}:offset={data['target_offset']}:"
+            f"linear=true:print_format=summary")
+
+
+def _merge(job: VodJob, per_rung: Dict[str, List[str]], per_audio: Dict[int, List[str]],
+           clip_dir: str):
+    s = get_settings()
+    merged_video, merged_audio = {}, {}
+    items = [("video", k, v) for k, v in per_rung.items()] + \
+            [("audio", k, v) for k, v in per_audio.items()]
+    for i, (kind, key, paths) in enumerate(items):
+        job.raise_if_cancelled()
+        if len(paths) == 1:
+            result = paths[0]
+        else:
+            tag = key if kind == "video" else f"audio_{key // 1000}k"
+            lst = os.path.join(clip_dir, f"concat_{tag}.txt")
+            with open(lst, "w") as f:
+                f.write("ffconcat version 1.0\n")
+                for p in paths:
+                    f.write(f"file '{os.path.abspath(p)}'\n")
+            result = os.path.join(clip_dir, f"merged_{tag}.mp4")
+            job.run_ffmpeg([s.ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-f", "concat",
+                            "-safe", "0", "-i", lst, "-c", "copy", "-avoid_negative_ts",
+                            "make_zero", result], f"Merge {tag}")
+        (merged_video if kind == "video" else merged_audio)[key] = result
+        job.advance((i + 1) / max(1, len(items)))
+    return merged_video, merged_audio
+
+
+# ----------------------------------------------------------------------------
+# Helpers: packaging
+# ----------------------------------------------------------------------------
+def _ts_segment_cmd(video: str, audio: Optional[str], name: str, output_dir: str,
+                    seg_times: List[float]) -> List[str]:
+    """Segment a merged rung at EXACT times with -c copy (stock-FFmpeg equivalent of
+    AI-Transcoder's -hls_force_times)."""
+    s = get_settings()
+    cmd = [s.ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-i", video]
+    if audio:
+        cmd += ["-i", audio, "-map", "0:v:0", "-c:v", "copy", "-map", "1:a:0", "-c:a", "copy"]
     else:
         cmd += ["-map", "0:v:0", "-c:v", "copy", "-an"]
-    times_str = ",".join(f"{t:.6f}" for t in segment_times)
-    cmd += [
-        "-f", "segment",
-        "-segment_times", times_str,
-        "-segment_time_delta", "0.05",
-        "-segment_format", "mpegts",
-        "-segment_list", os.path.join(output_dir, f"variant_{name}.m3u8"),
-        "-segment_list_type", "m3u8",
-        "-segment_start_number", "1",
-        "-break_non_keyframes", "0",
-        os.path.join(output_dir, f"segment_{name}_%05d.ts"),
-    ]
+    cmd += ["-dn", "-sn", "-f", "segment"]
+    if seg_times:
+        cmd += ["-segment_times", ",".join(f"{t:.6f}" for t in seg_times)]
+    else:
+        cmd += ["-segment_time", "86400"]
+    cmd += ["-segment_time_delta", "0.05", "-segment_format", "mpegts",
+            "-segment_list", os.path.join(output_dir, f"variant_{name}.m3u8"),
+            "-segment_list_type", "m3u8", "-segment_start_number", "1",
+            "-break_non_keyframes", "0", os.path.join(output_dir, f"segment_{name}_%05d.ts")]
     return cmd
 
 
-def _build_fmp4_segment_command(merged_video: str, merged_audio: Optional[str], name: str,
-                                seg_dur: float, ffmpeg_path: str, seg_ext: str = "m4s") -> list:
-    """Segment a merged AV1 variant into fragmented-MP4 (CMAF) parts via the HLS
-    muxer. AV1 cannot be carried in MPEG-TS, so HLS AV1 requires fMP4 (an
-    init.mp4 + media segments referenced by EXT-X-MAP).
-
-    IMPORTANT: all OUTPUT names here are bare (no directory) and the caller runs
-    ffmpeg with cwd=output_dir. FFmpeg's HLS muxer derives the init-segment
-    directory by splitting the playlist path on '/' only, so a Windows path
-    (C:\\...\\out\\variant.m3u8) leaves the init written to the process CWD, not
-    the output dir (segments present, init missing -> 404). Bare names + cwd
-    avoid that path-separator parsing entirely and work on every OS. The merged
-    input stays an absolute path (reading is separator-agnostic).
-
-    seg_ext selects the media-segment extension ('m4s' or 'mp4'); the init is
-    always .mp4. The merged file already has keyframes forced on the GOP grid,
-    so -hls_time == seg_dur splits uniformly. We -c copy (no re-encode); the HLS
-    muxer writes the init, EXT-X-MAP and EXTINF, so the playlist is NOT run
-    through _normalize_variant_playlist."""
-    ext = "mp4" if str(seg_ext).lstrip(".").lower() == "mp4" else "m4s"
-    cmd = [ffmpeg_path, "-y", "-hide_banner", "-i", merged_video]
-    if merged_audio and os.path.exists(merged_audio):
-        cmd += ["-i", merged_audio, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]
+def _fmp4_segment_cmd(video: str, audio: Optional[str], r: dict, segment_length: float) -> List[str]:
+    """AV1 → fragmented MP4 via the HLS muxer, run with cwd=output_dir and bare names (see
+    the Windows note in the git history). AV1 cannot be carried in MPEG-TS."""
+    s = get_settings()
+    name = r["name"]
+    ext = "mp4" if str(r.get("av1_segment_ext", "m4s")).lstrip(".").lower() == "mp4" else "m4s"
+    seg_dur = r["gop_frames"] / float(r["fps"])
+    seg_dur = max(seg_dur, segment_length) if abs(seg_dur - segment_length) > 0.5 else seg_dur
+    cmd = [s.ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-i", video]
+    if audio:
+        cmd += ["-i", audio, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]
     else:
         cmd += ["-map", "0:v:0", "-c", "copy", "-an"]
-    cmd += [
-        "-f", "hls",
-        "-hls_time", f"{seg_dur:.3f}",
-        "-hls_playlist_type", "vod",
-        "-hls_list_size", "0",
-        "-hls_segment_type", "fmp4",
-        "-hls_fmp4_init_filename", f"init_{name}.mp4",
-        "-hls_segment_filename", f"segment_{name}_%05d.{ext}",
-        "-hls_flags", "independent_segments",
-        "-start_number", "1",
-        f"variant_{name}.m3u8",
-    ]
+    cmd += ["-f", "hls", "-hls_time", f"{seg_dur:.3f}", "-hls_playlist_type", "vod",
+            "-hls_list_size", "0", "-hls_segment_type", "fmp4",
+            "-hls_fmp4_init_filename", f"init_{name}.mp4",
+            "-hls_segment_filename", f"segment_{name}_%05d.{ext}",
+            "-hls_flags", "independent_segments", "-start_number", "1", f"variant_{name}.m3u8"]
     return cmd
 
 
-def _normalize_variant_playlist(playlist_path: str) -> Optional[list]:
-    """Rewrite a segment-muxer playlist with proper HLS headers (VERSION:6,
-    TARGETDURATION, MEDIA-SEQUENCE:1, PLAYLIST-TYPE:VOD, INDEPENDENT-SEGMENTS)
-    and basename segment URIs. Returns the (extinf, name) pairs."""
+def _normalize_variant_playlist(playlist_path: str, fix_first: bool = False) -> Optional[list]:
+    """Rewrite a segment-muxer playlist with proper HLS headers and basename URIs.
+
+    With `fix_first`, the first EXTINF is recomputed from the first video PTS of segments 1
+    and 2: the segment muxer counts the first segment from the stream's start DTS, which
+    adds the B-frame delay (2 frames) to it and shifts every later segment's start time
+    used for subtitles and ad markers."""
     p = Path(playlist_path)
     if not p.exists():
         return None
@@ -373,14 +1183,17 @@ def _normalize_variant_playlist(playlist_path: str) -> Optional[list]:
             i += 1
     if not pairs:
         return None
-    import math as _math
-    targetduration = max(1, _math.ceil(max(d for d, _ in pairs)))
-    out = [
-        "#EXTM3U\n", "#EXT-X-VERSION:6\n",
-        f"#EXT-X-TARGETDURATION:{targetduration}\n",
-        "#EXT-X-MEDIA-SEQUENCE:1\n", "#EXT-X-PLAYLIST-TYPE:VOD\n",
-        "#EXT-X-INDEPENDENT-SEGMENTS\n",
-    ]
+    if fix_first and len(pairs) >= 2:
+        p1 = _first_pts_90k(str(p.parent / pairs[0][1]), default=None)
+        p2 = _first_pts_90k(str(p.parent / pairs[1][1]), default=None)
+        if p1 is not None and p2 is not None:
+            true1 = (p2 - p1) / 90000.0
+            if 0 < true1 and abs(true1 - pairs[0][0]) < 0.5:
+                pairs[0] = (true1, pairs[0][1])
+    target = max(1, math.ceil(round(max(d for d, _ in pairs), 3)))
+    out = ["#EXTM3U\n", "#EXT-X-VERSION:6\n", f"#EXT-X-TARGETDURATION:{target}\n",
+           "#EXT-X-MEDIA-SEQUENCE:1\n", "#EXT-X-PLAYLIST-TYPE:VOD\n",
+           "#EXT-X-INDEPENDENT-SEGMENTS\n"]
     for dur, fname in pairs:
         out.append(f"#EXTINF:{dur:.6f},\n{fname}\n")
     out.append("#EXT-X-ENDLIST\n")
@@ -388,566 +1201,132 @@ def _normalize_variant_playlist(playlist_path: str) -> Optional[list]:
     return pairs
 
 
-def _get_first_pts_90k(ffprobe_path: str, segment_path: str) -> int:
-    """Return the first video packet PTS of a TS segment in 90kHz units, for the
-    subtitle X-TIMESTAMP-MAP. Falls back to ffmpeg's default mpegts start."""
+def _first_pts_90k(segment_path: str, default: Optional[int] = 126000) -> Optional[int]:
+    s = get_settings()
+    import subprocess
     try:
-        result = subprocess.run(
-            [ffprobe_path, "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "packet=pts_time", "-of", "csv=p=0", segment_path],
-            capture_output=True, text=True, timeout=20)
-        for line in result.stdout.splitlines():
+        r = subprocess.run([s.ffprobe_path, "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+                            "-read_intervals", "%+#1", segment_path],
+                           capture_output=True, text=True, timeout=30)
+        for line in r.stdout.splitlines():
             line = line.strip().strip(",")
             if line:
                 return int(round(float(line) * 90000))
     except Exception:
         pass
-    return 126000  # ffmpeg mpegts default initial PTS (~1.4s)
+    return default
 
 
-# ----------------------------------------------------------------------------
-# Master playlist
-# ----------------------------------------------------------------------------
-def _h264_profile_idc(profile_name: str) -> str:
-    p = str(profile_name).lower()
-    if p in ("100", "high"):
-        return "64"
-    if p in ("77", "main"):
-        return "4d"
-    return "42"
-
-
-def _codecs_string(variant: dict) -> str:
-    codec = variant.get("video_codec", "libx264")
-    if is_av1(codec):
-        return av1_codecs_string(variant.get("height", 0))
-    if codec == "libx265":
-        return "hvc1.1.6.L93.B0,mp4a.40.2"
-    profile_idc = _h264_profile_idc(variant.get("profile", "main"))
+def _measured_bandwidth(playlist: Path) -> Tuple[int, int]:
+    """(BANDWIDTH, AVERAGE-BANDWIDTH) measured from the real segments: peak segment
+    bitrate x 1.1, and total bits / total duration (AI-Transcoder)."""
     try:
-        level_int = int(round(float(variant.get("level", "4.1")) * 10))
-    except (ValueError, TypeError):
-        level_int = 41
-    constraint = "40" if profile_idc == "4d" else "00"
-    return f"avc1.{profile_idc}{constraint}{level_int:02x},mp4a.40.2"
+        _, segs, _ = parse_variant_segments(playlist)
+    except OSError:
+        return 0, 0
+    rates, bits, dur = [], 0, 0.0
+    init_bits = 0
+    for line in playlist.read_text(encoding="utf-8").splitlines():
+        m = re.search(r'#EXT-X-MAP:URI="([^"]+)"', line)
+        if m and (playlist.parent / m.group(1)).exists():
+            init_bits = (playlist.parent / m.group(1)).stat().st_size * 8
+    for start, end, fname, _l in segs:
+        f = playlist.parent / fname
+        if not f.exists():
+            continue
+        b = f.stat().st_size * 8
+        d = end - start
+        bits += b
+        if d > 0:
+            rates.append(b / d)
+            dur += d
+    if not rates:
+        return 0, 0
+    return int(max(rates) * 1.1), int((bits + init_bits) / dur) if dur > 0 else 0
 
 
-def _write_master_playlist(master_path: str, variants: list, sub_lang: Optional[str], fps: Fraction):
+def _codecs_for(r: dict, merged_video: str, has_audio: bool) -> Optional[str]:
+    codec = r.get("video_codec", "libx264")
+    if is_av1(codec):
+        v = av1_codecs_string(r["height"]).split(",")[0]
+        if "10" in r.get("pix_fmt", ""):
+            v = v.rsplit(".", 1)[0] + ".10"
+    else:
+        info = ffmpeg_runner.probe_json(["-select_streams", "v:0", "-show_entries",
+                                         "stream=profile,level,codec_name", "-of", "json",
+                                         merged_video])
+        st = (info.get("streams") or [{}])[0]
+        if not st:
+            return None
+        if st.get("codec_name") == "hevc":
+            v = media.hevc_codecs_string(st.get("profile"), st.get("level"))
+        else:
+            v = media.h264_codecs_string(st.get("profile"), st.get("level"))
+    return f"{v},mp4a.40.2" if has_audio else v
+
+
+def _write_master_playlist(job: VodJob, master_path: str, rungs: List[dict],
+                           merged_video: Dict[str, str], output_dir: str,
+                           sub_lang: Optional[str], has_audio: bool) -> None:
     lines = ["#EXTM3U\n", "#EXT-X-VERSION:6\n", "#EXT-X-INDEPENDENT-SEGMENTS\n"]
-    has_subs = sub_lang is not None
-    frame_rate = f"{float(fps):.3f}"
-    for v in variants:
-        name = f"{v.get('height', 0)}p"
-        bw = int(v.get("video_bitrate", 2000000)) + int(v.get("audio_bitrate", 128000))
-        parts = [
-            f"BANDWIDTH={bw}",
-            f"AVERAGE-BANDWIDTH={bw}",
-            f'CODECS="{_codecs_string(v)}"',
-            f"RESOLUTION={v['width']}x{v['height']}",
-            f"FRAME-RATE={frame_rate}",
-        ]
-        line = "#EXT-X-STREAM-INF:" + ",".join(parts)
-        if has_subs:
-            line += ',SUBTITLES="subs"'
-        lines.append(line + "\n")
-        lines.append(f"variant_{name}.m3u8\n")
-    if has_subs:
-        lines.append(
-            f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",'
-            f'DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE="{sub_lang}",URI="sub_{sub_lang}.m3u8"\n'
-        )
+    if sub_lang:
+        lines.append(f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="{language_name(sub_lang)}",'
+                     f'DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE="{sub_lang}",'
+                     f'URI="sub_{sub_lang}.m3u8"\n')
+    for r in rungs:
+        playlist = Path(output_dir) / f"variant_{r['name']}.m3u8"
+        bw, avg = _measured_bandwidth(playlist)
+        if not bw:
+            bw = avg = int(r.get("maxrate") or r.get("video_bitrate") or 2500000) + \
+                (int(r.get("audio_bitrate") or 128000) if has_audio else 0)
+            job.log(f"{r['name']}: bandwidth could not be measured; using the configured rate",
+                    "WARNING")
+        parts = [f"BANDWIDTH={bw}", f"AVERAGE-BANDWIDTH={avg}"]
+        codecs = _codecs_for(r, merged_video[r["name"]], has_audio)
+        if codecs:
+            parts.append(f'CODECS="{codecs}"')
+        parts += [f"RESOLUTION={r['width']}x{r['height']}", f"FRAME-RATE={float(r['fps']):.3f}"]
+        if sub_lang:
+            parts.append('SUBTITLES="subs"')
+        lines.append("#EXT-X-STREAM-INF:" + ",".join(parts) + "\n")
+        lines.append(f"variant_{r['name']}.m3u8\n")
+        job.log(f"{r['name']}: BANDWIDTH={bw} AVERAGE-BANDWIDTH={avg} CODECS={codecs}")
     Path(master_path).write_text("".join(lines), encoding="utf-8")
 
 
-# ----------------------------------------------------------------------------
-# Subprocess runner with cancel + progress
-# ----------------------------------------------------------------------------
-def _run_ffmpeg(cmd: list, log_path: str, pinfo: dict, base_pct: int, span_pct: int,
-                expected_seconds: float, cwd: Optional[str] = None) -> int:
-    """Run an ffmpeg command, streaming to the persistent log, supporting cancel
-    via pinfo['cancel'] and updating pinfo['progress_pct'] from the time= output.
-    `cwd` sets the process working directory (used for fMP4 output so relative
-    filenames resolve into the output dir regardless of path separators).
-    Returns the process return code (or -1 if cancelled)."""
-    with open(log_path, "a", errors="replace") as log_f:
-        log_f.write(f"\n$ {' '.join(cmd)}\n")
-        if cwd:
-            log_f.write(f"(cwd={cwd})\n")
-        log_f.flush()
-        proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, cwd=cwd)
-        pinfo["current_proc"] = proc
-
-        while proc.poll() is None:
-            if pinfo.get("cancel"):
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=10)
-                except Exception:
-                    proc.kill()
-                return -1
-            if expected_seconds and expected_seconds > 0:
-                elapsed = _tail_time(log_path)
-                if elapsed is not None:
-                    frac = max(0.0, min(elapsed / expected_seconds, 1.0))
-                    pinfo["progress_pct"] = min(99, base_pct + int(span_pct * frac))
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
-
-    pinfo["progress_pct"] = min(99, base_pct + span_pct)
-    return proc.returncode
-
-
-_TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
-
-
-def _tail_time(log_path: str) -> Optional[float]:
-    try:
-        with open(log_path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 8192))
-            chunk = f.read().decode("utf-8", errors="replace")
-        matches = _TIME_RE.findall(chunk)
-        if matches:
-            h, m, s = matches[-1]
-            return int(h) * 3600 + int(m) * 60 + float(s)
-    except Exception:
-        pass
-    return None
-
-
-# ----------------------------------------------------------------------------
-# Public API
-# ----------------------------------------------------------------------------
-def start_vod_job(job_config: dict, db_update_callback=None) -> dict:
-    job_id = job_config.get("job_id") or str(uuid.uuid4())
-    name = job_config.get("name", job_id)
-    logging.info(f"[VOD:{name}] Starting job {job_id}")
-
-    work_root = get_settings().work_dir
-    work_root.mkdir(parents=True, exist_ok=True)
-    tmp_dir = tempfile.mkdtemp(prefix=f"vod_{job_id[:8]}_", dir=str(work_root))
-    dest = job_config.get("output_destination", "LOCAL").upper()
-    _local_path = job_config.get("local_path", "").strip()
-    output_dir = _local_path if (dest == "LOCAL" and _local_path) else os.path.join(tmp_dir, "output")
-    os.makedirs(output_dir, exist_ok=True)
-
-    safe_name = _sanitize_filename(name)
-    os.makedirs(_LOGS_DIR, exist_ok=True)
-    log_path = os.path.join(_LOGS_DIR, f"{safe_name}.log")
-    _job_log_paths[job_id] = log_path
-    from logging_setup import rotate_channel_log
-    rotate_channel_log(log_path)
-    Path(log_path).write_text(f"--- VOD job {name} ({job_id}) started {datetime.utcnow().isoformat()} ---\n")
-
-    lock = threading.Lock()
-    _vod_locks[job_id] = lock
-    _vod_jobs[job_id] = {
-        "job_config": job_config,
-        "tmp_dir": tmp_dir,
-        "output_dir": output_dir,
-        "log_path": log_path,
-        "status": "RUNNING",
-        "progress_pct": 0,
-        "started_at": datetime.utcnow().isoformat(),
-        "cancel": False,
-        "current_proc": None,
-    }
-
-    if db_update_callback:
-        db_update_callback(job_id, "RUNNING", None)
-
-    _executor.submit(_run_vod_pipeline, job_id, db_update_callback)
-
-    return {
-        "success": True,
-        "job_id": job_id,
-        "status": "RUNNING",
-        "playback_url": _build_playback_url(job_config),
-        "pid": None,
-    }
-
-
-def _run_vod_pipeline(job_id: str, db_update_callback=None):
-    pinfo = _vod_jobs.get(job_id)
-    if not pinfo:
-        return
-    job_config = pinfo["job_config"]
-    name = job_config.get("name", job_id)
-    output_dir = pinfo["output_dir"]
-    log_path = pinfo["log_path"]
-    tmp_dir = pinfo["tmp_dir"]
-    ffmpeg_path = get_settings().ffmpeg_path
-
-    observer = handler = periodic = s3_client = None
-    status = "FAILED"
-    error_msg = ""
-
-    try:
-        input_url = job_config["input_url"].strip()
-        variants = job_config.get("variants", [])
-        if not variants:
-            raise RuntimeError("No output variants specified")
-        # Highest resolution first (master + reference segments use the top rung).
-        variants = sorted(variants, key=lambda v: int(v.get("height", 0)), reverse=True)
-
-        output_type = job_config.get("output_type", "HLS").upper()
-        segment_size = int(job_config.get("segment_length", 6))
-        master_filename = job_config.get("master_filename", "master")
-        preset = job_config.get("preset", "medium")
-        hls_playlist_type = job_config.get("hls_playlist_type", "vod")
-        hls_flags = job_config.get("hls_flags", "independent_segments")
-
-        info = _get_video_info(input_url)
-        fps = info["fps"]
-        duration = info["duration"]
-        gop_frames = int(round(segment_size * float(fps)))
-        if gop_frames <= 0:
-            gop_frames = segment_size * 25
-        _clog(log_path, "INFO", f"[VOD:{name}] fps={fps} duration={duration:.3f}s gop_frames={gop_frames}")
-
-        clips_sec = _normalize_clips(job_config.get("clips", []), fps, duration)
-        use_open_ended = len(clips_sec) == 1 and clips_sec[0] == (0.0, 0.0)
-        total_output_duration = sum(max(0.0, e - s) for s, e in clips_sec) or duration
-        pinfo["total_output_duration"] = total_output_duration
-
-        # S3: the package is built in the job's work directory and uploaded once it is final
-        # (after ESAM injection and playlist rewriting), then the work directory is deleted.
-        # Uploading while FFmpeg writes would publish half-written segments and draft playlists.
-        dest = job_config.get("output_destination", "LOCAL").upper()
-
-        if output_type != "HLS":
-            # MP4: single encode of the first clip range.
-            _run_mp4_pipeline(pinfo, input_url, variants, clips_sec, fps, preset,
-                              output_dir, master_filename, ffmpeg_path, use_open_ended)
+def _package_mp4(job: VodJob, rungs, merged_video, audio_for, output_dir: str, master: str):
+    """MP4 output: one progressive file per rung (top rung = <master>.mp4)."""
+    s = get_settings()
+    job.set_stage("PACKAGING_HLS")
+    for i, r in enumerate(rungs):
+        name = f"{master}.mp4" if i == 0 else f"{master}_{r['name']}.mp4"
+        cmd = [s.ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-i", merged_video[r["name"]]]
+        a = audio_for(r)
+        if a:
+            cmd += ["-i", a, "-map", "0:v:0", "-map", "1:a:0"]
         else:
-            _run_hls_pipeline(pinfo, job_config, input_url, variants, clips_sec, fps,
-                              gop_frames, preset, segment_size, hls_playlist_type, hls_flags,
-                              master_filename, output_dir, tmp_dir, ffmpeg_path,
-                              use_open_ended, total_output_duration)
-
-        if pinfo.get("cancel"):
-            status = "STOPPED"
-        else:
-            if dest == "S3":
-                pinfo["progress_pct"] = 99
-                bucket, prefix = effective_s3_location(job_config, name)
-                _clog(log_path, "INFO", f"[VOD:{name}] Uploading to s3://{bucket}/{prefix}/")
-                # Raises on any file that did not arrive: the job then FAILS rather than
-                # reporting success for output that only ever existed on this server.
-                cnt = upload_directory_to_s3(output_dir, bucket, prefix, build_s3_client())
-                _clog(log_path, "INFO", f"[VOD:{name}] S3 upload complete: {cnt} files")
-            status = "COMPLETED"
-            pinfo["progress_pct"] = 100
-
-    except Exception as e:
-        _clog(log_path, "ERROR", f"[VOD:{name}] Pipeline error: {e}")
-        logging.exception(f"[VOD:{name}] Pipeline error")
-        error_msg = str(e)
-        status = "STOPPED" if pinfo.get("cancel") else "FAILED"
-        _stop_watchers(observer, handler, periodic)
-
-    # Persist a final status marker so the log is never empty for finished jobs.
-    try:
-        with open(log_path, "a", errors="replace") as lf:
-            lf.write(f"\n--- Transcoder: Status {status} | {datetime.utcnow().isoformat()} ---\n")
-            if error_msg:
-                lf.write(f"ERROR: {error_msg}\n")
-    except Exception:
-        pass
-
-    lock = _vod_locks.get(job_id)
-    if lock:
-        with lock:
-            if job_id in _vod_jobs:
-                _vod_jobs[job_id]["status"] = status
-                _vod_jobs[job_id]["completed_at"] = datetime.utcnow().isoformat()
-
-    if status == "FAILED" and not error_msg:
-        try:
-            error_msg = Path(log_path).read_text(errors="replace")[-3000:]
-        except Exception:
-            pass
-
-    if db_update_callback:
-        db_update_callback(job_id, status, None, error_msg if status == "FAILED" else None)
-
-    try:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    except Exception:
-        pass
-    _vod_jobs.pop(job_id, None)
-    _vod_locks.pop(job_id, None)
+            cmd += ["-map", "0:v:0"]
+        cmd += ["-c", "copy", "-movflags", "+faststart", os.path.join(output_dir, name)]
+        job.run_ffmpeg(cmd, f"MP4 {r['name']}")
+        job.advance((i + 1) / len(rungs))
 
 
-def _run_hls_pipeline(pinfo, job_config, input_url, variants, clips_sec, fps, gop_frames,
-                      preset, segment_size, hls_playlist_type, hls_flags, master_filename,
-                      output_dir, tmp_dir, ffmpeg_path, use_open_ended, total_output_duration):
-    name = job_config.get("name")
-    log_path = pinfo["log_path"]
-    num_clips = len(clips_sec)
-
-    # 1) Encode each clip separately into per-variant MP4 + audio MP4.
-    #    Each clip starts with a fresh IDR; GOP offset aligns its keyframes to
-    #    the global GOP grid so copy-segmentation later yields uniform segments
-    #    plus clean short segments at clip transitions.
-    per_variant_clips = {f"{v.get('height', 0)}p": [] for v in variants}
-    audio_clips = []
-    encoded_base = 0.0  # seconds of content encoded so far (for progress)
-
-    for ci, (cs, ce) in enumerate(clips_sec):
-        if pinfo.get("cancel"):
-            return
-        clip_dur = (ce - cs) if not use_open_ended else (total_output_duration or 1.0)
-        gop_offset = _clip_gop_offset_seconds(cs, fps, gop_frames)
-        cmd, vpaths, apath = _build_clip_command(
-            input_url, ci, cs, ce, variants, fps, gop_frames, gop_offset,
-            preset, tmp_dir, deinterlace=True, use_open_ended=use_open_ended,
-            ffmpeg_path=ffmpeg_path)
-
-        base_pct = int(encoded_base / max(total_output_duration, 0.001) * 60)
-        span_pct = max(1, int(clip_dur / max(total_output_duration, 0.001) * 60))
-        rc = _run_ffmpeg(cmd, log_path, pinfo, base_pct, span_pct, clip_dur)
-        if rc == -1:
-            return
-        if rc != 0:
-            raise RuntimeError(f"Clip {ci} encode failed (rc={rc}); see log")
-
-        for vname, p in vpaths.items():
-            per_variant_clips[vname].append(p)
-        if os.path.exists(apath):
-            audio_clips.append(apath)
-        encoded_base += clip_dur
-
-    # 2) Merge clips per variant (+ audio). Single clip => use directly.
-    pinfo["progress_pct"] = 62
-    merged_video = {}
-    for vname, paths in per_variant_clips.items():
-        if not paths:
+def _validate_mp4(job: VodJob, output_dir: str, master: str, rungs, expected: float):
+    problems = []
+    for i, r in enumerate(rungs):
+        name = f"{master}.mp4" if i == 0 else f"{master}_{r['name']}.mp4"
+        p = os.path.join(output_dir, name)
+        if not os.path.exists(p) or os.path.getsize(p) == 0:
+            problems.append(f"{name} is missing or empty")
             continue
-        if len(paths) == 1:
-            merged_video[vname] = paths[0]
-        else:
-            out = os.path.join(tmp_dir, f"merged_{vname}.mp4")
-            rc = _run_ffmpeg(_build_concat_merge_command(paths, out, tmp_dir, vname, ffmpeg_path),
-                             log_path, pinfo, 62, 1, 0)
-            if rc == -1:
-                return
-            if rc != 0:
-                raise RuntimeError(f"Merge failed for {vname} (rc={rc})")
-            merged_video[vname] = out
-
-    merged_audio = None
-    if audio_clips:
-        if len(audio_clips) == 1:
-            merged_audio = audio_clips[0]
-        else:
-            merged_audio = os.path.join(tmp_dir, "merged_audio.mp4")
-            rc = _run_ffmpeg(_build_concat_merge_command(audio_clips, merged_audio, tmp_dir, "audio", ffmpeg_path),
-                             log_path, pinfo, 64, 1, 0)
-            if rc == -1:
-                return
-            if rc != 0:
-                raise RuntimeError(f"Audio merge failed (rc={rc})")
-
-    # 3) Segment each merged variant at EXACT computed times (segment muxer +
-    #    -c copy). Cuts land on the keyframes we forced during encode -> uniform
-    #    6.006s segments + short segments only at clip in/out points.
-    pinfo["progress_pct"] = 66
-    segment_times, _total = _compute_segment_times(
-        clips_sec, fps, gop_frames, use_open_ended, total_output_duration)
-    logging.info(f"[VOD:{name}] {len(segment_times)} segment-cut times computed")
-    gop_dur = gop_frames / float(fps)
-    n = len(variants)
-    for vi, v in enumerate(variants):
-        if pinfo.get("cancel"):
-            return
-        vname = f"{v.get('height', 0)}p"
-        if vname not in merged_video:
-            continue
-        base = 66 + int(vi / n * 20)
-        if is_av1(v.get("video_codec", "")):
-            # AV1 -> fragmented-MP4 (CMAF) segments; the HLS muxer writes the
-            # playlist with EXT-X-MAP, so do NOT normalize it afterwards.
-            # Run with cwd=output_dir + bare names so the init segment always
-            # lands in output_dir (see _build_fmp4_segment_command).
-            seg_ext = v.get("av1_segment_ext", "m4s")
-            cmd = _build_fmp4_segment_command(merged_video[vname], merged_audio, vname,
-                                              gop_dur, ffmpeg_path, seg_ext=seg_ext)
-            rc = _run_ffmpeg(cmd, log_path, pinfo, base, max(1, int(20 / n)), 0,
-                             cwd=output_dir)
-            if rc == -1:
-                return
-            if rc != 0:
-                raise RuntimeError(f"AV1 fMP4 segmentation failed for {vname} (rc={rc})")
-        else:
-            cmd = _build_segment_command(merged_video[vname], merged_audio, vname,
-                                         output_dir, segment_times, ffmpeg_path)
-            rc = _run_ffmpeg(cmd, log_path, pinfo, base, max(1, int(20 / n)), 0)
-            if rc == -1:
-                return
-            if rc != 0:
-                raise RuntimeError(f"Segmentation failed for {vname} (rc={rc})")
-            _normalize_variant_playlist(os.path.join(output_dir, f"variant_{vname}.m3u8"))
-
-    # 4) Reference video segments come from the top (first) variant playlist.
-    pinfo["progress_pct"] = 88
-    top_name = f"{variants[0].get('height', 0)}p"
-    top_playlist = Path(output_dir) / f"variant_{top_name}.m3u8"
-    video_segments = []
-    if top_playlist.exists():
-        _, video_segments, _ = parse_variant_segments(top_playlist)
-
-    # MPEGTS base (first video packet PTS) for the subtitle X-TIMESTAMP-MAP.
-    # fMP4/AV1 media timelines start at 0, so the base is 0 there; TS segments
-    # carry ffmpeg's ~1.4s initial PTS which we read from the first segment.
-    top_is_av1 = is_av1(variants[0].get("video_codec", ""))
-    mpegts_base = 0 if top_is_av1 else 126000
-    if video_segments and not top_is_av1:
-        first_ts = os.path.join(output_dir, video_segments[0][2])
-        if os.path.exists(first_ts):
-            mpegts_base = _get_first_pts_90k(get_settings().ffprobe_path, first_ts)
-    logging.info(f"[VOD:{name}] subtitle MPEGTS base = {mpegts_base}")
-
-    # 5) Subtitles: convert -> parse -> clip/offset onto compacted timeline ->
-    #    segment aligned to video_segments (with X-TIMESTAMP-MAP for sync).
-    sub_lang = job_config.get("subtitle_language", "en")
-    sub_url = job_config.get("subtitle_url")
-    sub_playlist = None
-    if sub_url and video_segments:
-        vtt_tmp = os.path.join(tmp_dir, f"source_{sub_lang}.vtt")
-        if convert_subtitle_to_vtt(ffmpeg_path, sub_url, vtt_tmp):
-            cues = parse_vtt_cues(Path(vtt_tmp))
-            merged_cues = build_merged_timeline_cues(cues, clips_sec if not use_open_ended else [])
-            sub_playlist = segment_vtt_for_hls(merged_cues, video_segments, output_dir,
-                                               sub_lang, mpegts_base_90k=mpegts_base)
-
-    # 6) Master playlist.
-    pinfo["progress_pct"] = 92
-    _write_master_playlist(os.path.join(output_dir, f"{master_filename}.m3u8"),
-                           variants, sub_lang if sub_playlist else None, fps)
-
-    # 7) ESAM injection (remapped to compacted timeline, aligned to video_segments).
-    if job_config.get("esam_enabled") and job_config.get("esam_scc_xml"):
-        events = parse_esam_scc_xml(job_config["esam_scc_xml"])
-        if events:
-            if not use_open_ended:
-                events = remap_esam_events_for_merged_clips(events, clips_sec)
-            cnt = process_esam_on_output(output_dir, events, sub_playlist,
-                                         mcc_xml=job_config.get("esam_mcc_xml"),
-                                         video_segments=video_segments)
-            logging.info(f"[VOD:{name}] Injected {cnt} ESAM marker lines")
-
-    pinfo["progress_pct"] = 99
-
-
-def _run_mp4_pipeline(pinfo, input_url, variants, clips_sec, fps, preset,
-                      output_dir, master_filename, ffmpeg_path, use_open_ended):
-    """Simple progressive MP4 of the top variant over the first clip range."""
-    log_path = pinfo["log_path"]
-    v = variants[0]
-    cs, ce = clips_sec[0]
-    out_file = os.path.join(output_dir, f"{master_filename}.mp4")
-    codec = v.get("video_codec", "libx264")
-    bitrate = int(v.get("video_bitrate", 4000000))
-    gop_frames = max(1, int(round(2 * float(fps))))  # 2s GOP for progressive MP4
-    cmd = [ffmpeg_path, "-y", "-hide_banner"]
-    cmd += ["-ss", f"{cs:.3f}"]
-    if not use_open_ended:
-        cmd += ["-t", f"{max(0.0, ce - cs):.3f}"]
-    cmd += ["-i", input_url]
-    if is_av1(codec):
-        cmd += av1_video_args(codec, None, bitrate, gop_frames, v.get("av1_preset"))
-    else:
-        cmd += ["-c:v", codec, "-b:v", str(bitrate), "-preset", preset]
-    cmd += ["-r", f"{fps.numerator}/{fps.denominator}", "-pix_fmt", "yuv420p",
-            "-c:a", v.get("audio_codec", "aac"),
-            "-b:a", str(v.get("audio_bitrate", 128000)),
-            "-ar", str(v.get("sample_rate", 48000)),
-            out_file]
-    dur = (ce - cs) if not use_open_ended else 0
-    rc = _run_ffmpeg(cmd, log_path, pinfo, 0, 99, dur)
-    if rc == -1:
-        return
-    if rc != 0:
-        raise RuntimeError(f"MP4 encode failed (rc={rc})")
-
-
-def _stop_watchers(observer, handler, periodic):
-    try:
-        if periodic:
-            periodic.stop()
-        if handler:
-            handler.stop()
-        if observer and observer.is_alive():
-            observer.stop()
-            observer.join(timeout=5)
-    except Exception as e:
-        logging.warning(f"Error stopping watchers: {e}")
-
-
-def _build_playback_url(job_config: dict) -> str:
-    dest = job_config.get("output_destination", "LOCAL").upper()
-    master = job_config.get("master_filename", "master")
-    if dest == "S3":
-        return s3_playback_url(job_config, master, job_config.get("name", ""))
-    elif dest == "MEDIAPACKAGE":
-        return job_config.get("mediapackage_url", "")
-    local = job_config.get("local_path", "/tmp/output")
-    return f"file://{local}/{master}.m3u8"
-
-
-def stop_vod_job(job_id: str, db_update_callback=None) -> dict:
-    pinfo = _vod_jobs.get(job_id)
-    if not pinfo:
-        return {"success": False, "error": "Job not found or already finished"}
-    pinfo["cancel"] = True
-    proc = pinfo.get("current_proc")
-    if proc and proc.poll() is None:
+        info = ffmpeg_runner.probe_json(["-show_entries", "format=duration", "-of", "json", p])
         try:
-            proc.terminate()
-        except Exception:
-            pass
-    logging.info(f"[VOD] Stop requested for {job_id}")
-    return {"success": True, "message": "Stop requested"}
-
-
-def get_vod_job_status(job_id: str) -> dict:
-    pinfo = _vod_jobs.get(job_id)
-    if not pinfo:
-        return {"job_id": job_id, "status": "NOT_FOUND"}
-    status = pinfo.get("status", "RUNNING")
-    return {
-        "job_id": job_id,
-        "status": status,
-        "started_at": pinfo.get("started_at"),
-        "pid": pinfo["current_proc"].pid if pinfo.get("current_proc") else None,
-        "progress_pct": 100 if status == "COMPLETED" else pinfo.get("progress_pct", 0),
-    }
-
-
-def list_active_vod_jobs() -> list:
-    return [
-        {"job_id": jid, "status": info.get("status", "RUNNING"),
-         "name": info["job_config"].get("name", jid),
-         "started_at": info.get("started_at")}
-        for jid, info in _vod_jobs.items()
-    ]
-
-
-def get_vod_job_logs(job_id: str, tail: int = 100) -> str:
-    pinfo = _vod_jobs.get(job_id)
-    if pinfo:
-        log_path = pinfo.get("log_path", "")
-    else:
-        log_path = _job_log_paths.get(job_id, "")
-    if not log_path or not os.path.exists(log_path):
-        return ""
-    try:
-        with open(log_path, "r", errors="replace") as f:
-            lines = f.readlines()
-        return "".join(lines[-tail:])
-    except Exception:
-        return ""
+            d = float((info.get("format") or {}).get("duration") or 0)
+        except (TypeError, ValueError):
+            d = 0
+        if expected and abs(d - expected) > 1.0:
+            problems.append(f"{name} runs {d:.3f}s but {expected:.3f}s was expected")
+    if problems:
+        raise JobFailed("The output failed validation:\n  " + "\n  ".join(problems),
+                        "VALIDATING_OUTPUT")

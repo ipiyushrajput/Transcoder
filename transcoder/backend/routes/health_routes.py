@@ -83,6 +83,7 @@ def _running() -> dict:
     from live_transcoder import list_active_live_channels
     return {
         "vod_running": sum(1 for j in list_active_vod_jobs() if j.get("status") == "RUNNING"),
+        "vod_queued": sum(1 for j in list_active_vod_jobs() if j.get("status") == "PENDING"),
         "live_running": len(list_active_live_channels()),
     }
 
@@ -136,6 +137,8 @@ def metrics():
     metric("transcoder_up", "gauge", "1 while the API answers.", [(env, 1)])
     metric("transcoder_vod_jobs_running", "gauge", "VOD jobs encoding now.",
            [(env, running["vod_running"])])
+    metric("transcoder_vod_jobs_queued", "gauge", "VOD jobs waiting for a worker.",
+           [(env, running["vod_queued"])])
     metric("transcoder_live_channels_running", "gauge", "Live channels on air now.",
            [(env, running["live_running"])])
     metric("transcoder_live_loop_restarts", "gauge",

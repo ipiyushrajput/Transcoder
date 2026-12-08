@@ -24,7 +24,7 @@ import boto3
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-UPLOAD_SUFFIXES = (".ts", ".m3u8", ".mp4", ".m4s", ".vtt", ".fmp4", ".aac")
+UPLOAD_SUFFIXES = (".ts", ".m3u8", ".mp4", ".m4s", ".vtt", ".fmp4", ".aac", ".jpg")
 
 _CONTENT_TYPES = {
     ".m3u8": "application/vnd.apple.mpegurl",
@@ -34,6 +34,7 @@ _CONTENT_TYPES = {
     ".fmp4": "video/mp4",
     ".vtt": "text/vtt",
     ".aac": "audio/aac",
+    ".jpg": "image/jpeg",
 }
 
 
@@ -268,3 +269,174 @@ def start_live_upload_watcher(local_dir: str, bucket: str, s3_prefix: str, s3_cl
     periodic.start()
 
     return observer, handler, periodic
+
+
+# ----------------------------------------------------------------------------
+# VOD publish (AI-Transcoder parity: s3_io.upload_directory + remove_stale_objects)
+# ----------------------------------------------------------------------------
+PUBLISH_PHASES = ("media", "playlists", "master playlist")
+
+
+def _is_master_playlist(path: str) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return "#EXT-X-STREAM-INF" in f.read()
+    except OSError:
+        return False
+
+
+def publish_phases(files):
+    """Segments/subtitles/thumbnails first, then variant and subtitle playlists, the master
+    last: whenever a player or CDN fetches a playlist, everything it references is already
+    in S3 (a CDN could otherwise cache 404s)."""
+    phases = [[], [], []]
+    for path in files:
+        if not path.endswith(".m3u8"):
+            phases[0].append(path)
+        else:
+            phases[2 if _is_master_playlist(path) else 1].append(path)
+    return [sorted(g) for g in phases]
+
+
+def _transfer_config():
+    from boto3.s3.transfer import TransferConfig
+    return TransferConfig(multipart_threshold=64 * 1024 * 1024,
+                          multipart_chunksize=32 * 1024 * 1024,
+                          max_concurrency=8, use_threads=True)
+
+
+def publish_vod_package(local_dir: str, bucket: str, prefix: str, s3_client=None,
+                        threads: int = 16, should_cancel=lambda: False,
+                        log=logging.info, remove_stale: bool = True) -> dict:
+    """Upload a finished VOD package in three phases, verify every object with HEAD
+    (size), then delete objects under `prefix/` left over from an earlier run.
+
+    Stops at a phase boundary on any failure (S3UploadError), so a master playlist is never
+    published over media that did not arrive intact; the previously published package, if
+    any, stays live."""
+    from concurrent.futures import ThreadPoolExecutor
+    if not bucket:
+        raise S3UploadError("No S3 bucket (job s3_bucket or S3_BUCKET) to upload to.")
+    prefix = (prefix or "").strip("/")
+    client = s3_client or build_s3_client()
+    files = []
+    for root, _d, names in os.walk(local_dir):
+        for n in names:
+            if n.endswith(UPLOAD_SUFFIXES):
+                files.append(os.path.join(root, n))
+    if not files:
+        raise S3UploadError(f"No output files were produced in {local_dir}")
+    total_bytes = sum(os.path.getsize(f) for f in files)
+    log(f"Uploading {len(files)} file(s), {total_bytes / 1048576:.1f} MB -> s3://{bucket}/{prefix}")
+    config = _transfer_config()
+
+    def key_for(path):
+        rel = os.path.relpath(path, local_dir).replace("\\", "/")
+        return f"{prefix}/{rel}" if prefix else rel
+
+    def upload_one(path):
+        if should_cancel():
+            return None, "cancelled"
+        key = key_for(path)
+        last = None
+        for attempt in range(3):
+            try:
+                client.upload_file(path, bucket, key, ExtraArgs=extra_args_for(path), Config=config)
+                head = client.head_object(Bucket=bucket, Key=key)
+                if int(head.get("ContentLength", -1)) != os.path.getsize(path):
+                    raise S3UploadError("size mismatch after upload")
+                return key, None
+            except Exception as e:
+                last = e
+                time.sleep(1.0 * (attempt + 1))
+        logging.error(f"Upload failed for {key}: {last}")
+        return None, f"{os.path.relpath(path, local_dir)}: {last}"
+
+    keys = []
+    with ThreadPoolExecutor(max_workers=max(1, threads), thread_name_prefix="s3-publish") as pool:
+        for phase_name, group in zip(PUBLISH_PHASES, publish_phases(files)):
+            outcomes = list(pool.map(upload_one, group))
+            if should_cancel():
+                raise S3UploadError("Upload cancelled")
+            failures = [err for _, err in outcomes if err]
+            keys.extend(k for k, _ in outcomes if k)
+            if failures:
+                remaining = PUBLISH_PHASES[PUBLISH_PHASES.index(phase_name) + 1:]
+                raise S3UploadError(
+                    f"{len(failures)} file(s) failed to upload to s3://{bucket}/{prefix}: "
+                    + "; ".join(failures[:5]) + (" ..." if len(failures) > 5 else "")
+                    + (f". The {' and '.join(remaining)} were not uploaded, so the previously "
+                       f"published package (if any) is still the live one." if remaining else ""))
+            log(f"S3 publish: {phase_name} done ({len(group)} file(s))")
+
+    stale = {"deleted": 0, "failed": 0}
+    if remove_stale and prefix:
+        stale = remove_stale_objects(client, bucket, prefix, set(keys), log=log)
+    log(f"All {len(keys)} object(s) verified in s3://{bucket}/{prefix}")
+    return {"uploaded": len(keys), "bytes": total_bytes, "stale_removed": stale["deleted"],
+            "keys": keys}
+
+
+def remove_stale_objects(client, bucket: str, prefix: str, keep_keys, log=logging.info) -> dict:
+    """Delete objects under ``prefix/`` that are not part of the new package. Runs only
+    after the new package is fully uploaded and verified; failures are warnings only."""
+    prefix = (prefix or "").strip("/")
+    if not prefix:
+        raise S3UploadError("Refusing to clean an empty S3 prefix (the whole bucket).")
+    stale = []
+    try:
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket,
+                                                                      Prefix=f"{prefix}/"):
+            stale.extend(o["Key"] for o in page.get("Contents", []) if o["Key"] not in keep_keys)
+    except Exception as e:
+        logging.warning(f"Could not list s3://{bucket}/{prefix} for stale objects: {e}")
+        return {"deleted": 0, "failed": 0}
+    deleted = failed = 0
+    for i in range(0, len(stale), 1000):
+        batch = stale[i:i + 1000]
+        try:
+            resp = client.delete_objects(Bucket=bucket,
+                                         Delete={"Objects": [{"Key": k} for k in batch]})
+            failed += len(resp.get("Errors") or [])
+            deleted += len(batch) - len(resp.get("Errors") or [])
+        except Exception as e:
+            logging.warning(f"Could not delete {len(batch)} stale object(s): {e}")
+            failed += len(batch)
+    if deleted:
+        log(f"Removed {deleted} object(s) left from an earlier run under s3://{bucket}/{prefix}/")
+    return {"deleted": deleted, "failed": failed}
+
+
+def parse_s3_url(url: str):
+    """'s3://bucket/key' -> (bucket, key)."""
+    rest = url[len("s3://"):]
+    bucket, _, key = rest.partition("/")
+    if not bucket or not key:
+        raise ValueError(f"{url!r} is not s3://bucket/key")
+    return bucket, key
+
+
+def download_s3_object(url: str, dest_path: str, s3_client=None, should_cancel=lambda: False,
+                       log=logging.info) -> str:
+    """Download an s3:// input (video or subtitle) with the instance role. Returns the path."""
+    bucket, key = parse_s3_url(url)
+    client = s3_client or build_s3_client()
+    head = client.head_object(Bucket=bucket, Key=key)
+    size = int(head.get("ContentLength", 0))
+    log(f"Downloading s3://{bucket}/{key} ({size / 1048576:.1f} MB)")
+    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+
+    def _cb(_n):
+        if should_cancel():
+            raise S3UploadError("Download cancelled")
+    client.download_file(bucket, key, dest_path, Config=_transfer_config(), Callback=_cb)
+    got = os.path.getsize(dest_path)
+    if size and got != size:
+        raise S3UploadError(f"Short download of s3://{bucket}/{key}: {got} of {size} bytes")
+    return dest_path
+
+
+def s3_object_size(url: str, s3_client=None) -> int:
+    bucket, key = parse_s3_url(url)
+    client = s3_client or build_s3_client()
+    return int(client.head_object(Bucket=bucket, Key=key).get("ContentLength", 0))

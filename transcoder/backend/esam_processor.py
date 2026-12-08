@@ -103,48 +103,86 @@ def parse_mcc_xml_asset_tags(xml_string: str) -> dict:
     return asset_tags_map
 
 
-def remap_esam_events_for_merged_clips(events: list, clips_sec: list) -> list:
-    """Remap ESAM NPT values from the original source timeline to the
-    compacted (clipped + merged) output timeline.
+def prepare_esam_events(events: list, clips_sec: list, fps, snap_frames: int = 10) -> list:
+    """AI-Transcoder's pre-processing on the SOURCE timeline: de-duplicate by NPT (first
+    wins) and snap an event within `snap_frames` of a clip's end onto that end frame, so a
+    break meant for a clip boundary lands exactly on it."""
+    unique, seen = [], set()
+    for ev in events:
+        if ev.get("npt") is None or ev["npt"] in seen:
+            continue
+        seen.add(ev["npt"])
+        unique.append(dict(ev))
+    if len(unique) != len(events):
+        logging.info(f"ESAM: de-duplicated {len(events)} events to {len(unique)} by NPT")
+    f = float(fps) if fps else 0.0
+    if f > 0 and clips_sec:
+        ends = [math.floor(float(ce) * f) for _, ce in clips_sec]
+        for ev in unique:
+            frame = math.floor(float(ev["npt"]) * f)
+            nearest = min(ends, key=lambda cf: abs(cf - frame))
+            if abs(frame - nearest) <= snap_frames and frame != nearest:
+                logging.info(f"ESAM: snapping {ev['npt']:.3f}s to the clip end {nearest / f:.3f}s")
+                ev["npt"] = nearest / f
+    return unique
 
-    clips_sec: list of (start_orig_seconds, end_orig_seconds) in source time,
-    in playback order.
-    """
+
+def remap_esam_events_for_merged_clips(events: list, clips_sec: list) -> list:
+    """Remap ESAM NPT values from the source timeline to the compacted output timeline.
+
+    clips_sec: (start, end) source windows **in playback order** (the order the clips are
+    encoded and merged). An event inside a clip maps to its position in that clip's output;
+    an event in a gap maps to the output start of the clip that follows it in source time;
+    an event after every clip maps to the end of the timeline."""
     if not events:
         return []
     if not clips_sec:
-        return list(events)
-
-    processed = sorted(
-        [(float(s), float(e)) for s, e in clips_sec if float(e) > float(s)],
-        key=lambda x: x[0],
-    )
-    if not processed:
+        return [dict(e) for e in events]
+    clips = [(float(s), float(e)) for s, e in clips_sec if float(e) > float(s)]
+    if not clips:
         return []
+    offsets, acc = [], 0.0
+    for cs, ce in clips:
+        offsets.append(acc)
+        acc += ce - cs
+    total = acc
 
     remapped = []
     for ev in events:
-        npt = ev["npt"]
-        offset = 0.0
+        npt = float(ev["npt"])
         new_npt = None
-        for (cs, ce) in processed:
-            dur = ce - cs
-            if npt < cs - FLOAT_TOLERANCE:
-                new_npt = offset
-                break
+        for (cs, ce), off in zip(clips, offsets):
             if cs - FLOAT_TOLERANCE <= npt < ce + FLOAT_TOLERANCE:
-                new_npt = npt - cs + offset
+                new_npt = min(max(npt - cs, 0.0), ce - cs) + off
                 break
-            offset += dur
         if new_npt is None:
-            new_npt = offset  # beyond all clips -> end of timeline
+            later = [(cs, off) for (cs, _), off in zip(clips, offsets) if cs >= npt]
+            new_npt = min(later)[1] if later else total
         ev2 = dict(ev)
         ev2["npt"] = round(new_npt, 3)
         remapped.append(ev2)
-
     remapped.sort(key=lambda x: x["npt"])
-    logging.info(f"Remapped {len(remapped)} ESAM events to compacted timeline")
+    logging.info(f"Remapped {len(remapped)} ESAM events to the compacted timeline")
     return remapped
+
+
+def esam_force_times(remapped_events: list, clip_join_times: list, fps,
+                     total_duration: float, debounce_frames: int = 5) -> list:
+    """Times (output timeline) where every rendition must start a new segment: each ad
+    signal plus each clip join, debounced at `debounce_frames` (AI-Transcoder's
+    -hls_force_times, here fed to the segment muxer and to -force_key_frames)."""
+    f = float(fps) if fps else 25.0
+    pts = sorted({round(float(e["npt"]), 6) for e in remapped_events}
+                 | {round(float(t), 6) for t in clip_join_times})
+    pts = [t for t in pts if 0.0 < t < total_duration - 0.5 / f]
+    out = []
+    min_gap = debounce_frames / f
+    for t in pts:
+        if not out or t - out[-1] > min_gap:
+            out.append(t)
+        else:
+            logging.info(f"ESAM: debouncing force time {t:.6f}s (too close to {out[-1]:.6f}s)")
+    return out
 
 
 def parse_variant_segments(m3u8_path: Path):
@@ -226,81 +264,125 @@ def _find_subtitle_playlist_paths(lines, basepath: Path) -> list:
     return paths
 
 
+MARKER_SNAP_SECONDS = 0.5
+
+
+def _nearest_segment_start(segments, npt: float):
+    best = None
+    for idx, (sstart, _e, _f, _l) in enumerate(segments):
+        start = round(float(sstart), 3)
+        if best is None or abs(npt - start) < abs(npt - best[1]):
+            best = (idx, start)
+    return best
+
+
 def inject_markers_into_variant(m3u8_path: Path, events: list,
                                 asset_tags_map: dict = None,
                                 video_segments: list = None) -> int:
-    """Inject Elemental-style ad markers into a media playlist.
+    """Inject Elemental-style ad markers into one media playlist (AI-Transcoder logic).
 
-    Markers are inserted on their own lines AFTER a segment URI (i.e. between
-    two segments) — never between an #EXTINF and its URI. Events whose NPT
-    aligns with a segment boundary are placed before that segment.
-
-    For 0-duration breaks (point-in-time, the common ESAM case):
-        #EXT-X-CUE-OUT:0
-        #EXT-X-ASSET:...        (from MCC XML, keyed by acquisitionSignalID)
-        #EXT-X-CUE-IN
-    """
-    if asset_tags_map is None:
-        asset_tags_map = {}
-
-    lines, segments, total = parse_variant_segments(m3u8_path)
+    * A signal within 0.05 s of a segment start goes before that segment; within 0.5 s it
+      is snapped onto that boundary (the encoder split the segment there).
+    * A signal inside a segment goes after it; past the end, before #EXT-X-ENDLIST (a
+      duplicate CUE-OUT there is suppressed; a CUE-IN there is skipped).
+    * 0-duration: CUE-OUT:0 [+ ASSET] + CUE-IN. Otherwise CUE-OUT:<d> [+ ASSET], then
+      CUE-OUT-CONT:<elapsed>/<d> after each following segment, CUE-IN when it ends.
+    * segmentTypeId 53 alone: CUE-IN."""
+    asset_tags_map = asset_tags_map or {}
+    m3u8_path = Path(m3u8_path)
+    lines, segments, _total = parse_variant_segments(m3u8_path)
     if not segments:
-        logging.info(f"{Path(m3u8_path).name}: no segments, skipping ESAM")
+        logging.info(f"{m3u8_path.name}: no segments, skipping ESAM")
         return 0
+    ref = video_segments if video_segments else segments
+    # Align to the reference by index; a playlist with a different segment count (e.g. an
+    # AV1 rung) uses its own timings.
+    if len(ref) != len(segments):
+        ref = segments
 
-    # Use the video playlist's segment timing for alignment when provided; the
-    # subtitle playlist aligns 1:1 with it so the segment index maps directly.
-    ref_segments = video_segments if video_segments else segments
-
-    plans = []  # (target_seg_index, event)  -- insert AFTER this segment's URI
-    for ev in events:
-        npt = round(ev.get("npt", 0.0), 3)
-        target = None
-        for idx, (sstart, send, _f, _l) in enumerate(ref_segments):
-            sstart_n = round(sstart, 3)
-            send_n = round(send, 3)
-            if math.isclose(npt, sstart_n, abs_tol=FLOAT_TOLERANCE):
-                # Boundary -> place before this segment == after the previous one.
-                target = idx - 1
-                break
-            if sstart_n < npt < send_n + FLOAT_TOLERANCE:
-                target = idx
-                break
-        if target is None:
-            last_start = round(ref_segments[-1][0], 3)
-            last_end = round(ref_segments[-1][1], 3)
-            if npt >= last_start - FLOAT_TOLERANCE and npt <= last_end + FLOAT_TOLERANCE:
-                target = len(ref_segments) - 1
-            else:
-                logging.info(f"{Path(m3u8_path).name}: signal {npt:.3f}s outside segments, skipping")
+    plans = []
+    for ev0 in events:
+        ev = dict(ev0)
+        npt = round(float(ev.get("npt", 0.0)), 3)
+        nearest = _nearest_segment_start(ref, npt)
+        if nearest is not None:
+            b, boundary = nearest
+            distance = abs(npt - boundary)
+            playlist_end = round(float(ref[-1][1]), 3)
+            nearer_end = abs(npt - playlist_end) <= distance
+            if FLOAT_TOLERANCE < distance <= MARKER_SNAP_SECONDS and not nearer_end:
+                plans.append({"seg_index": b - 1 if b > 0 else -1, "event": ev,
+                              "npt_aligned": boundary})
                 continue
-        plans.append((target, ev))
-
+        matched = False
+        for idx, (sstart, send, _f, _l) in enumerate(ref):
+            s0, s1 = round(float(sstart), 3), round(float(send), 3)
+            if math.isclose(npt, s0, abs_tol=FLOAT_TOLERANCE):
+                plans.append({"seg_index": idx - 1 if idx else -1, "event": ev, "npt_aligned": s0})
+                matched = True
+                break
+            if s0 < npt < s1 + FLOAT_TOLERANCE:
+                plans.append({"seg_index": idx, "event": ev, "npt_aligned": s0})
+                matched = True
+                break
+        if not matched:
+            last_start, last_end = round(float(ref[-1][0]), 3), round(float(ref[-1][1]), 3)
+            if last_start <= npt <= last_end + FLOAT_TOLERANCE:
+                plans.append({"seg_index": len(ref) - 1, "event": ev, "npt_aligned": last_start})
+            elif npt > last_end + FLOAT_TOLERANCE:
+                plans.append({"seg_index": len(ref) - 1, "event": ev, "npt_aligned": last_end,
+                              "insert_at_end": True})
+            else:
+                logging.info(f"{m3u8_path.name}: signal {npt:.3f}s outside segments, skipped")
     if not plans:
         return 0
+    plans.sort(key=lambda p: (p["seg_index"], p["npt_aligned"], p["event"].get("npt", 0.0)),
+               reverse=True)
 
-    # Insert from the back so earlier line indices stay valid.
-    plans.sort(key=lambda p: p[0], reverse=True)
+    def _dur(ev):
+        d = ev.get("duration") if ev.get("duration") is not None else 0.0
+        d = round(float(d), 3)
+        return 0.0 if d < FLOAT_TOLERANCE else d
 
     inserted = 0
-    for target_idx, ev in plans:
-        if target_idx < 0:
-            # Before the very first segment.
-            insert_pos = max(0, segments[0][3] - 1)
-        elif target_idx < len(segments):
-            insert_pos = segments[target_idx][3] + 1  # after that segment's URI
-        else:
-            insert_pos = len(lines)
+    for plan in plans:
+        idx, ev = plan["seg_index"], plan["event"]
+        stype = str(ev.get("segmentTypeId") or "")
+        dur = _dur(ev)
+        acq = ev.get("acquisitionSignalID")
 
-        if _has_marker_near(lines, insert_pos,
-                            ["#EXT-X-CUE-OUT", "#EXT-X-CUE-OUT-CONT", "#EXT-X-CUE-IN"]):
+        if plan.get("insert_at_end"):
+            try:
+                insert_pos = len(lines) - 1 - next(i for i, ln in enumerate(reversed(lines))
+                                                   if ln.strip() == "#EXT-X-ENDLIST")
+            except StopIteration:
+                insert_pos = len(lines)
+            if stype == "53":
+                continue
+            block = [f"#EXT-X-CUE-OUT:{'0' if dur == 0.0 else f'{dur:.3f}'}\n"]
+            if acq and acq in asset_tags_map:
+                block.append(f"{asset_tags_map[acq]}\n")
+            if dur == 0.0:
+                block.append("#EXT-X-CUE-IN\n")
+            if _has_marker_near(lines, insert_pos, ["#EXT-X-CUE-OUT"]):
+                continue
+            for ln in reversed(block):
+                lines.insert(insert_pos, ln)
+            inserted += len(block)
             continue
 
-        stype = str(ev.get("segmentTypeId") or "")
-        dur = ev.get("duration") if ev.get("duration") is not None else 0.0
-        dur = round(float(dur), 3)
-        if dur < FLOAT_TOLERANCE:
-            dur = 0.0
+        if idx == -1:
+            sstart = 0.0
+            insert_pos = max(0, segments[0][3] - 1)
+        else:
+            sstart = segments[idx][0]
+            insert_pos = segments[idx][3] + 1
+
+        exists = _has_marker_near(lines, insert_pos,
+                                  ["#EXT-X-CUE-OUT", "#EXT-X-CUE-OUT-CONT", "#EXT-X-CUE-IN"])
+        aligned = math.isclose(plan["npt_aligned"], round(float(sstart), 3), abs_tol=FLOAT_TOLERANCE)
+        if exists and aligned:
+            continue
 
         if stype == "53":
             lines.insert(insert_pos, "#EXT-X-CUE-IN\n")
@@ -309,39 +391,44 @@ def inject_markers_into_variant(m3u8_path: Path, events: list,
             continue
 
         block = [f"#EXT-X-CUE-OUT:{'0' if dur == 0.0 else f'{dur:.3f}'}\n"]
-        acq = ev.get("acquisitionSignalID")
         if acq and acq in asset_tags_map:
             block.append(f"{asset_tags_map[acq]}\n")
         if dur == 0.0:
             block.append("#EXT-X-CUE-IN\n")
-
-        for off, tag in enumerate(block):
-            lines.insert(insert_pos + off, tag)
+        for off, ln in enumerate(block):
+            lines.insert(insert_pos + off, ln)
         _bump_segment_lines(segments, insert_pos, delta=len(block))
         inserted += len(block)
+        if dur == 0.0:
+            continue
 
-        # Non-zero duration: emit CUE-OUT-CONT chain then CUE-IN.
-        if dur > 0.0:
-            anchor = round(segments[target_idx][0], 3) if 0 <= target_idx < len(segments) else 0.0
-            j = target_idx + 1
-            while j < len(segments):
-                seg_start, _se, _sf, seg_line = segments[j]
-                elapsed = round(round(seg_start, 3) - anchor, 3)
-                pos = seg_line + 1
-                if elapsed >= dur - FLOAT_TOLERANCE:
-                    if not _has_marker_near(lines, pos, ["#EXT-X-CUE-IN"]):
-                        lines.insert(pos, "#EXT-X-CUE-IN\n")
-                        _bump_segment_lines(segments, pos)
-                        inserted += 1
-                    break
-                cont = f"#EXT-X-CUE-OUT-CONT:{elapsed:.3f}/{dur:.3f}\n"
-                if not _has_marker_near(lines, pos, ["#EXT-X-CUE-OUT-CONT"]):
-                    lines.insert(pos, cont)
+        anchor = round(float(sstart), 3) if idx >= 0 else 0.0
+        j = idx + 1
+        while j < len(segments):
+            seg_start, _se, _sf, seg_line = segments[j]
+            elapsed = round(round(float(seg_start), 3) - anchor, 3)
+            pos = seg_line + 1
+            if elapsed >= dur - FLOAT_TOLERANCE:
+                if not _has_marker_near(lines, pos, ["#EXT-X-CUE-IN"]) or \
+                        not math.isclose(elapsed, dur, abs_tol=FLOAT_TOLERANCE):
+                    lines.insert(pos, "#EXT-X-CUE-IN\n")
                     _bump_segment_lines(segments, pos)
                     inserted += 1
-                j += 1
+                break
+            if not _has_marker_near(lines, pos, ["#EXT-X-CUE-OUT-CONT"]) or \
+                    not math.isclose(elapsed, dur, abs_tol=FLOAT_TOLERANCE):
+                lines.insert(pos, f"#EXT-X-CUE-OUT-CONT:{elapsed:.3f}/{dur:.3f}\n")
+                _bump_segment_lines(segments, pos)
+                inserted += 1
+            j += 1
+        else:
+            pos = segments[-1][3] + 1
+            if not _has_marker_near(lines, pos, ["#EXT-X-CUE-IN"]):
+                lines.insert(pos, "#EXT-X-CUE-IN\n")
+                _bump_segment_lines(segments, pos)
+                inserted += 1
 
-    Path(m3u8_path).write_text("".join(lines), encoding="utf-8")
+    m3u8_path.write_text("".join(lines), encoding="utf-8")
     return inserted
 
 

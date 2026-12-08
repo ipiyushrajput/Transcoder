@@ -24,7 +24,7 @@ class Job(Base):
     job_id = Column(String(36), unique=True, nullable=False, index=True)
     type = Column(Enum("VOD", "LIVE"), nullable=False, index=True)
     status = Column(
-        Enum("PENDING", "RUNNING", "COMPLETED", "FAILED", "STOPPED"),
+        Enum("PENDING", "RUNNING", "COMPLETED", "FAILED", "STOPPED", "CANCELLED"),
         default="PENDING",
         nullable=False,
         index=True,
@@ -57,6 +57,16 @@ class Job(Base):
     playback_url = Column(Text)
     process_pid = Column(Integer)
     error_message = Column(Text)
+    # VOD pipeline (migration 0003)
+    stage = Column(String(32))
+    error_stage = Column(String(32))
+    progress_pct = Column(Integer)
+    config_json = Column(_XML_TEXT)      # the job as submitted (re-queue, Clone)
+    options_json = Column(Text)          # job-level encode options
+    resolved_json = Column(_XML_TEXT)    # what "follow source" resolved to
+    idempotency_key = Column(String(128), unique=True, index=True)
+    request_hash = Column(String(64))
+    retained_path = Column(String(500))  # package kept after a failed upload
     started_at = Column(DateTime)
     completed_at = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
@@ -83,6 +93,7 @@ class JobVariant(Base):
     bandwidth = Column(Integer)
     av1_preset = Column(Integer)  # AV1 speed knob (svtav1 0-13 / aom 0-8 / rav1e 0-10)
     av1_segment_ext = Column(String(8))  # AV1 fMP4 media segment extension: m4s | mp4
+    options_json = Column(Text)  # per-rung options: rate control, crf, threads, format, ...
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
