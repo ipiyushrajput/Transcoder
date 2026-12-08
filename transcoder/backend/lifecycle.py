@@ -13,6 +13,7 @@ would show "In Progress" forever and their Stop buttons would do nothing. So at 
 - leftover work directories from the dead process are deleted;
 - channel logs older than LOG_RETENTION_DAYS are deleted.
 """
+import json
 import logging
 import shutil
 import time
@@ -102,6 +103,23 @@ def terminate_stale_ffmpeg(pid) -> bool:
     return True
 
 
+def _variant_dict(v) -> dict:
+    d = {"width": v.width, "height": v.height, "video_codec": v.video_codec,
+         "video_bitrate": v.video_bitrate, "framerate": v.framerate, "gop": v.gop,
+         "reference_frames": v.reference_frames, "profile": v.profile, "level": v.level,
+         "audio_codec": v.audio_codec, "audio_bitrate": v.audio_bitrate,
+         "sample_rate": v.sample_rate, "av1_preset": v.av1_preset,
+         "av1_segment_ext": v.av1_segment_ext}
+    try:
+        extra = json.loads(v.options_json or "{}")
+    except (TypeError, ValueError):
+        extra = {}
+    if extra.get("resolution") == "source":
+        d["width"] = d["height"] = "source"
+    d.update(extra)
+    return d
+
+
 def _live_config_from_job(job, variants) -> dict:
     """Rebuild the start payload of a live channel from its stored row."""
     from routes.live_routes import _build_channel_config
@@ -125,15 +143,12 @@ def _live_config_from_job(job, variants) -> dict:
         "hls_flags": job.hls_flags or "delete_segments+append_list",
         "preset": job.preset or "veryfast",
         "loop_input": bool(job.loop_input),
-        "variants": [{
-            "width": v.width, "height": v.height, "video_codec": v.video_codec,
-            "video_bitrate": v.video_bitrate, "framerate": v.framerate, "gop": v.gop,
-            "reference_frames": v.reference_frames, "profile": v.profile, "level": v.level,
-            "audio_codec": v.audio_codec, "audio_bitrate": v.audio_bitrate,
-            "sample_rate": v.sample_rate, "av1_preset": v.av1_preset,
-            "av1_segment_ext": v.av1_segment_ext,
-        } for v in variants],
+        "variants": [_variant_dict(v) for v in variants],
     }
+    try:
+        data.update(json.loads(job.options_json or "{}"))
+    except (TypeError, ValueError):
+        pass
     return _build_channel_config(data, job.job_id)
 
 

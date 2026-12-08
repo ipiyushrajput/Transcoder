@@ -15,6 +15,7 @@ from s3_uploader import (build_s3_client, start_live_upload_watcher, effective_s
 from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
 from hls_input import resolve_live_input, should_loop
+import media
 
 _live_channels = {}
 _live_locks = {}
@@ -102,8 +103,15 @@ def build_live_hls_command(
     input_type: str = "HLS",
     loop_input: bool = False,
     remote: Optional[dict] = None,
+    resolved: Optional[dict] = None,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
+
+    `resolved` (from resolve_live_params) carries the rungs with every "follow source"
+    value filled in from a probe of the input — resolution, frame rate (fps filter), GOP,
+    video format, colour tags — plus deinterlace, aspect handling, audio sample rate and
+    channels, and whether the input has audio at all. Without it the raw variants are used
+    as before.
 
     `remote` = {"base": <URL directory, credentials included>, "stem": <name>} makes FFmpeg
     push the whole output with HTTP PUT (MediaPackage ingest) instead of writing files on
@@ -115,17 +123,26 @@ def build_live_hls_command(
     just emits the flag.
     """
     num = len(variants)
+    has_audio = True if resolved is None else bool(resolved.get("has_audio"))
 
-    filter_parts = [f"[0:v]split={num}{''.join(f'[v{i}]' for i in range(num))}"]
-    for i, v in enumerate(variants):
-        w, h = v["width"], v["height"]
+    if resolved is not None:
+        deint = f"{media.YADIF}," if resolved.get("deinterlace") else ""
+        filter_parts = [f"[0:v]{deint}split={num}{''.join(f'[v{i}]' for i in range(num))}"]
+        for i, v in enumerate(variants):
+            filter_parts.append(
+                f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}[v{i}out]")
+    else:
+        filter_parts = [f"[0:v]split={num}{''.join(f'[v{i}]' for i in range(num))}"]
+        for i, v in enumerate(variants):
+            w, h = v["width"], v["height"]
+            filter_parts.append(
+                f"[v{i}]scale=w={w}:h={h}:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[v{i}out]"
+            )
+    if has_audio:
         filter_parts.append(
-            f"[v{i}]scale=w={w}:h={h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[v{i}out]"
+            f"[0:a]asplit={num}{''.join(f'[a{i}out]' for i in range(num))}"
         )
-    filter_parts.append(
-        f"[0:a]asplit={num}{''.join(f'[a{i}out]' for i in range(num))}"
-    )
     filter_complex = "; ".join(filter_parts)
 
     cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "warning"]
@@ -152,19 +169,25 @@ def build_live_hls_command(
     cmd.extend(["-i", input_url])
     cmd.extend(["-filter_complex", filter_complex])
 
+    audio_opts = (resolved or {}).get("audio") or {}
     for i, v in enumerate(variants):
         codec = v.get("video_codec", "libx264")
-        bitrate = v.get("video_bitrate", 2000000)
+        bitrate = int(v.get("video_bitrate") or 2000000)
         framerate = v.get("framerate", "25")
-        gop = int(v.get("gop", 60))
+        gop = int(v["gop_frames"]) if resolved is not None else int(v.get("gop", 60))
         ref = int(v.get("reference_frames", 2))
         profile = v.get("profile", "main")
         level = v.get("level", "4.1")
         audio_codec = v.get("audio_codec", "aac")
         audio_bitrate = v.get("audio_bitrate", 128000)
         sample_rate = v.get("sample_rate", 48000)
+        maxrate = int(v.get("maxrate") or 0) or bitrate
+        bufsize = int(v.get("bufsize") or 0) or 2 * maxrate
+        crf_mode = resolved is not None and (v.get("rate_control") or "cbr").lower() == "crf"
 
-        cmd.extend(["-map", f"[v{i}out]", "-map", f"[a{i}out]"])
+        cmd.extend(["-map", f"[v{i}out]"])
+        if has_audio:
+            cmd.extend(["-map", f"[a{i}out]"])
 
         if is_av1(codec):
             # AV1: library-specific encoder args (low-latency tuning for live);
@@ -174,42 +197,58 @@ def build_live_hls_command(
                                       v.get("av1_preset"), low_latency=True))
         else:
             cmd.extend([f"-c:v:{i}", codec])
+            rc = (f"vbv-maxrate={maxrate // 1000}:vbv-bufsize={bufsize // 1000}" if crf_mode else
+                  f"nal-hrd=cbr:bitrate={bitrate // 1000}:vbv-maxrate={maxrate // 1000}:"
+                  f"vbv-bufsize={bufsize // 1000}")
             if codec == "libx264":
-                x264_params = (
-                    f"rc-lookahead=16:bframes=2:ref={ref}:nal-hrd=cbr:"
-                    f"bitrate={bitrate // 1000}:vbv-maxrate={bitrate // 1000}:"
-                    f"vbv-bufsize={bitrate // 500}"
-                )
-                cmd.extend([
-                    f"-x264-params:v:{i}", x264_params,
-                    f"-profile:v:{i}", profile,
-                    f"-level:v:{i}", level,
-                ])
+                x264_params = f"rc-lookahead=16:bframes=2:ref={ref}:{rc}"
+                if resolved is not None:
+                    x264_params += f":keyint={gop}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
+                cmd.extend([f"-x264-params:v:{i}", x264_params])
+                if str(profile or "auto").lower() != "auto":
+                    prof = profile
+                    if resolved is not None and "10" in v.get("pix_fmt", "") and \
+                            str(profile).lower() in ("main", "high", "baseline"):
+                        prof = "high10"
+                    cmd.extend([f"-profile:v:{i}", prof])
+                if str(level or "auto").lower() not in ("auto", ""):
+                    cmd.extend([f"-level:v:{i}", str(level)])
             elif codec == "libx265":
-                x265_params = (
-                    f"rc-lookahead=16:bframes=2:ref={ref}:"
-                    f"vbv-maxrate={bitrate // 1000}:vbv-bufsize={bitrate // 500}"
-                )
-                cmd.extend([
-                    f"-x265-params:v:{i}", x265_params,
-                    f"-tag:v:{i}", "hvc1",
-                ])
+                rc265 = rc.replace("nal-hrd=cbr:", "").replace(f"bitrate={bitrate // 1000}:", "")
+                x265_params = f"rc-lookahead=16:bframes=2:ref={ref}:{rc265}"
+                if resolved is not None:
+                    x265_params += f":keyint={gop}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
+                cmd.extend([f"-x265-params:v:{i}", x265_params, f"-tag:v:{i}", "hvc1"])
+            if crf_mode:
+                cmd.extend([f"-crf:v:{i}", str(v.get("crf"))])
+            else:
+                cmd.extend([f"-b:v:{i}", str(bitrate)])
             cmd.extend([
-                f"-b:v:{i}", str(bitrate),
                 f"-g:v:{i}", str(gop),
-                f"-preset:v:{i}", preset,
+                f"-preset:v:{i}", str(v.get("preset") or preset),
             ])
 
-        cmd.extend([
-            f"-r:v:{i}", str(framerate),
-            f"-pix_fmt:v:{i}", "yuv420p",
-            f"-c:a:{i}", audio_codec,
-            f"-b:a:{i}", str(audio_bitrate),
-            f"-ar:a:{i}", str(sample_rate),
-        ])
+        if resolved is not None:
+            # Frame rate comes from the fps filter in the graph.
+            cmd.extend([f"-pix_fmt:v:{i}", v["pix_fmt"], f"-color_range:v:{i}", v["color_range"]])
+            if v.get("color_tags"):
+                prim, trc, spc = v["color_tags"]
+                for opt, val in (("color_primaries", prim), ("color_trc", trc), ("colorspace", spc)):
+                    if val:
+                        cmd.extend([f"-{opt}:v:{i}", val])
+        else:
+            cmd.extend([f"-r:v:{i}", str(framerate), f"-pix_fmt:v:{i}", "yuv420p"])
+        if has_audio:
+            cmd.extend([f"-c:a:{i}", audio_codec, f"-b:a:{i}", str(audio_bitrate)])
+            sr = audio_opts.get("sample_rate") if resolved is not None else sample_rate
+            if sr:
+                cmd.extend([f"-ar:a:{i}", str(sr)])
+            if audio_opts.get("channels"):
+                cmd.extend([f"-ac:a:{i}", str(audio_opts["channels"])])
 
     stream_map = " ".join(
-        f"v:{i},a:{i},name:{v.get('height', str(i))}p"
+        (f"v:{i},a:{i}" if has_audio else f"v:{i}")
+        + f",name:{v.get('name') or str(v.get('height', i)) + 'p'}"
         for i, v in enumerate(variants)
     )
     cmd.extend(["-var_stream_map", stream_map])
@@ -283,6 +322,47 @@ def build_live_hls_command(
 
     cmd.append(variant_playlist)
     return cmd
+
+
+LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
+                    "audio_sample_rate", "audio_channels")
+
+
+def _needs_probe(cfg: dict) -> bool:
+    """True when some value can only come from the input (follow source)."""
+    for v in cfg.get("variants") or []:
+        if str(v.get("resolution", "")).lower() == "source" or media.is_source_dim(v.get("width")):
+            return True
+        if media.is_source(v.get("framerate", "source")) or str(v.get("framerate")).lower() == "half":
+            return True
+        if media.is_source(v.get("video_format", "source")):
+            return True
+    return False
+
+
+def resolve_live_params(cfg: dict, source_url: str, log=logging.info) -> dict:
+    """Probe the input and resolve every follow-source value for the live command.
+
+    Raises media.ResolveError when a value that must follow the source cannot be read.
+    A probe failure is tolerated when nothing needs it (the old behaviour)."""
+    seg = float(cfg.get("segment_length") or 4)
+    opts = {k: cfg[k] for k in LIVE_OPTION_KEYS if k in cfg}
+    try:
+        probe = media.probe_media(source_url)
+        log(f"Source: {media.describe_source(probe)}")
+    except media.ResolveError as e:
+        if _needs_probe(cfg):
+            raise media.ResolveError(f"The input could not be probed ({e}), and the ladder "
+                                     f"follows the source for resolution, frame rate or format.")
+        log(f"Input probe failed ({e}); using the ladder's fixed values.")
+        probe = {"has_video": True, "has_audio": True, "fps": None, "bit_depth": 8,
+                 "color_range": "tv", "is_interlaced": None}
+    variants = [dict(v) for v in cfg.get("variants") or []]
+    rungs = media.resolve_variants(variants, opts, probe, seg)
+    return {"rungs": rungs, "audio": media.resolve_audio(opts, probe, variants),
+            "deinterlace": media.should_deinterlace(opts.get("deinterlace", "auto"), probe),
+            "aspect_mode": opts.get("aspect_mode") or "pad",
+            "has_audio": bool(probe.get("has_audio", True)), "probe": probe}
 
 
 def build_live_rtmp_passthrough_command(
@@ -398,10 +478,20 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
                 return {"success": False, "error": str(e)}
             # MediaPackage keeps its own window; there is nothing local to delete.
             hls_flags = "+".join(f for f in hls_flags.split("+") if f and f != "delete_segments") or "append_list"
+        try:
+            resolved = resolve_live_params(channel_config, source_url,
+                                           log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+        except (media.ResolveError, ValueError) as e:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return {"success": False, "error": str(e)}
+        logging.info(f"[LIVE:{name}] Resolved rungs: " + ", ".join(
+            f"{r['name']} {r['width']}x{r['height']}@{media.fps_str(r['fps'])} gop={r['gop_frames']} "
+            f"{r['pix_fmt']}" for r in resolved["rungs"]))
         ffmpeg_cmd = build_live_hls_command(
             input_url=source_url,
             output_dir=output_dir,
-            variants=variants,
+            variants=resolved["rungs"],
+            resolved=resolved,
             segment_size=segment_size,
             master_filename=master_filename,
             preset=preset,

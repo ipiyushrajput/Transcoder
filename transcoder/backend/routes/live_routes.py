@@ -3,9 +3,11 @@ import logging
 from datetime import datetime
 from flask import Blueprint, request, jsonify
 from database import get_db, close_db, Job, JobVariant
+from routes.vod_routes import _variant_row
 from input_validator import validate_input_url, parse_probe_info
 from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
-                             list_active_live_channels)
+                             list_active_live_channels, LIVE_OPTION_KEYS)
+import json
 from config import get_settings
 from safety import check_job_urls, check_s3_destination, confine_output_path, ensure_free_space, UnsafeRequest
 from av1_utils import validate_av1_variants
@@ -43,6 +45,8 @@ def _save_live_job_to_db(channel_config: dict, channel_id: str, playback_url: st
             preset=channel_config.get("preset", "ultrafast"),
             loop_input=bool(channel_config.get("loop_input", False)),
             playback_url=playback_url,
+            options_json=json.dumps({k: channel_config[k] for k in LIVE_OPTION_KEYS
+                                     if k in channel_config}),
             # Recorded here, not by the start callback: the callback fires before this row
             # exists. The startup reconcile uses it to stop an FFmpeg a crash left behind.
             process_pid=pid,
@@ -52,24 +56,7 @@ def _save_live_job_to_db(channel_config: dict, channel_id: str, playback_url: st
         db.flush()
 
         for v in channel_config.get("variants", []):
-            variant = JobVariant(
-                job_id=channel_id,
-                width=v.get("width"),
-                height=v.get("height"),
-                video_codec=v.get("video_codec", "libx264"),
-                video_bitrate=v.get("video_bitrate"),
-                framerate=str(v.get("framerate", "25")),
-                gop=v.get("gop"),
-                reference_frames=v.get("reference_frames"),
-                profile=v.get("profile"),
-                level=str(v.get("level", "")),
-                audio_codec=v.get("audio_codec", "aac"),
-                audio_bitrate=v.get("audio_bitrate"),
-                sample_rate=v.get("sample_rate"),
-                av1_preset=v.get("av1_preset"),
-                av1_segment_ext=v.get("av1_segment_ext"),
-            )
-            db.add(variant)
+            db.add(_variant_row(channel_id, v))
 
         db.commit()
     except Exception as e:
@@ -145,6 +132,7 @@ def _build_channel_config(data: dict, channel_id: str) -> dict:
         "preset": data.get("preset", "ultrafast"),
         "loop_input": bool(data.get("loop_input", False)),
         "variants": data.get("variants", []),
+        **{k: data[k] for k in LIVE_OPTION_KEYS if k in data},
     }
 
 
@@ -155,6 +143,14 @@ def _validate_channel_request(data: dict):
             return f"Missing required field: {field}", 400
     if not data.get("variants"):
         return "At least one output variant is required", 400
+    from routes.vod_routes import validate_job_options, validate_variant
+    for i, v in enumerate(data.get("variants") or []):
+        err = validate_variant(i, v, vod=False)
+        if err:
+            return err, 400
+    err = validate_job_options(data, vod=False)
+    if err:
+        return err, 400
     av1_error = validate_av1_variants(data.get("variants", []))
     if av1_error:
         return av1_error, 400
@@ -252,6 +248,7 @@ def _apply_config_to_job(db, job: Job, cfg: dict, playback_url: str, status: str
     job.hls_flags = cfg.get("hls_flags")
     job.preset = cfg.get("preset")
     job.loop_input = bool(cfg.get("loop_input", False))
+    job.options_json = json.dumps({k: cfg[k] for k in LIVE_OPTION_KEYS if k in cfg})
     job.status = status
     job.process_pid = pid
     if playback_url:
@@ -264,23 +261,7 @@ def _apply_config_to_job(db, job: Job, cfg: dict, playback_url: str, status: str
     # Replace the variant set wholesale — an edit may add/remove rungs.
     db.query(JobVariant).filter(JobVariant.job_id == job.job_id).delete()
     for v in cfg.get("variants", []):
-        db.add(JobVariant(
-            job_id=job.job_id,
-            width=v.get("width"),
-            height=v.get("height"),
-            video_codec=v.get("video_codec", "libx264"),
-            video_bitrate=v.get("video_bitrate"),
-            framerate=str(v.get("framerate", "25")),
-            gop=v.get("gop"),
-            reference_frames=v.get("reference_frames"),
-            profile=v.get("profile"),
-            level=str(v.get("level", "")),
-            audio_codec=v.get("audio_codec", "aac"),
-            audio_bitrate=v.get("audio_bitrate"),
-            sample_rate=v.get("sample_rate"),
-            av1_preset=v.get("av1_preset"),
-            av1_segment_ext=v.get("av1_segment_ext"),
-        ))
+        db.add(_variant_row(job.job_id, v))
 
 
 @live_bp.route("/update", methods=["POST"])
