@@ -7,7 +7,7 @@ import tempfile
 import subprocess
 import threading
 from datetime import datetime
-from typing import List
+from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
 from s3_uploader import (build_s3_client, start_live_upload_watcher, effective_s3_location,
@@ -31,13 +31,51 @@ _RESTART_BACKOFF_SECONDS = 2.0
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _LOGS_DIR = str(get_settings().log_dir)
-os.makedirs(_LOGS_DIR, exist_ok=True)
+# Created lazily (at job start): an unwritable directory must not stop the API from
+# importing; /api/health reports it instead.
 
 
 def _sanitize_filename(name: str) -> str:
     import re
     safe = re.sub(r'[^\w\-]', '_', name.strip())
     return safe[:80] or "channel"
+
+
+def staged_hls_flags(flags: str) -> str:
+    """HLS flags for output that is uploaded and then removed from this server.
+
+    temp_file: FFmpeg writes each segment and playlist to name.tmp and renames it when
+    complete, so the uploader never sees a half-written file. delete_segments is dropped:
+    the uploader deletes each segment itself once S3 has it."""
+    parts = [f for f in (flags or "").split("+") if f and f != "delete_segments"]
+    if "temp_file" not in parts:
+        parts.append("temp_file")
+    return "+".join(parts)
+
+
+def mediapackage_target(url: str, user: str = "", password: str = "") -> dict:
+    """Split a MediaPackage HLS ingest URL (…/in/v2/<id>/<id>/channel) into the directory
+    FFmpeg PUTs into and the file stem, with the ingest credentials in the URL (MediaPackage
+    authenticates ingest with HTTP digest, which FFmpeg answers from the URL's userinfo)."""
+    from urllib.parse import quote, urlsplit, urlunsplit
+    parts = urlsplit((url or "").strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("MediaPackage ingest URL must be an http(s) URL")
+    path = parts.path.rstrip("/")
+    directory, _, last = path.rpartition("/")
+    stem = last[:-5] if last.endswith(".m3u8") else last
+    if not stem:
+        raise ValueError("MediaPackage ingest URL has no channel name (…/channel)")
+    netloc = parts.hostname + (f":{parts.port}" if parts.port else "")
+    if user:
+        netloc = f"{quote(user, safe='')}:{quote(password or '', safe='')}@{netloc}"
+    return {"base": urlunsplit((parts.scheme, netloc, directory, "", "")), "stem": stem}
+
+
+def redact(text: str) -> str:
+    """Hide credentials in URLs (scheme://user:secret@host) before anything is logged."""
+    import re
+    return re.sub(r"(://[^/\s:@]+):[^/\s@]*@", r"\1:***@", text)
 
 
 def _av1_segment_ext(variants: list) -> str:
@@ -63,8 +101,13 @@ def build_live_hls_command(
     ffmpeg_path: str = "ffmpeg",
     input_type: str = "HLS",
     loop_input: bool = False,
+    remote: Optional[dict] = None,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
+
+    `remote` = {"base": <URL directory, credentials included>, "stem": <name>} makes FFmpeg
+    push the whole output with HTTP PUT (MediaPackage ingest) instead of writing files on
+    this server: playlists <stem>.m3u8 / <stem>_<rung>.m3u8 and segments next to them.
 
     `loop_input` restarts a finite source from the beginning when it ends
     (-stream_loop -1), so the live output keeps running indefinitely. Callers
@@ -173,6 +216,35 @@ def build_live_hls_command(
 
     use_av1 = variants_use_av1(variants)
 
+    if remote:
+        # MediaPackage (or any HLS ingest that accepts PUT): nothing is written locally.
+        base, stem = remote["base"].rstrip("/"), remote["stem"]
+        cmd.extend([
+            "-f", "hls",
+            "-method", "PUT",
+            # Keep the channel up through a transient ingest error rather than exiting.
+            "-ignore_io_errors", "1",
+            "-start_number", "1",
+            "-hls_time", str(segment_size),
+            "-hls_list_size", str(hls_list_size),
+            "-master_pl_name", f"{stem}.m3u8",
+            "-hls_flags", hls_flags,
+        ])
+        if use_av1:
+            seg_ext = _av1_segment_ext(variants)
+            cmd.extend([
+                "-hls_segment_type", "fmp4",
+                "-hls_fmp4_init_filename", f"{stem}_init_%v.mp4",
+                "-hls_segment_filename", f"{base}/{stem}_%v_%05d.{seg_ext}",
+            ])
+        else:
+            cmd.extend([
+                "-hls_segment_type", "mpegts",
+                "-hls_segment_filename", f"{base}/{stem}_%v_%05d.ts",
+            ])
+        cmd.append(f"{base}/{stem}_%v.m3u8")
+        return cmd
+
     # AV1 cannot be carried in MPEG-TS: switch the whole output to fragmented
     # MP4 (CMAF) when any variant is AV1. fMP4 is valid for AVC/HEVC too, so a
     # mixed ladder stays consistent.
@@ -253,12 +325,17 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     work_root.mkdir(parents=True, exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_", dir=str(work_root))
 
-    # When destination is LOCAL and a path is provided, write segments directly
-    # there; otherwise use a sub-dir of tmp_dir (for S3 / MediaPackage).
+    # Where segments go:
+    #   LOCAL        -> the channel's directory (under TRANSCODER_OUTPUT_ROOT on a server);
+    #   S3           -> a staging directory in the work dir; each segment is uploaded and
+    #                   deleted as soon as it is complete, the directory removed on stop;
+    #   MEDIAPACKAGE -> pushed straight to the ingest URL with HTTP PUT; nothing on disk.
     dest = channel_config.get("output_destination", "LOCAL").upper()
     _local_path = channel_config.get("local_path", "").strip()
     if dest == "LOCAL" and _local_path:
         output_dir = _local_path
+    elif dest == "MEDIAPACKAGE":
+        output_dir = tmp_dir          # only FFmpeg's working directory; it writes nothing here
     else:
         output_dir = os.path.join(tmp_dir, "hls")
     os.makedirs(output_dir, exist_ok=True)
@@ -308,6 +385,19 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     else:
         hls_list_size = int(channel_config.get("hls_list_size", 6))
         hls_flags = channel_config.get("hls_flags", "delete_segments+append_list")
+        remote = None
+        if dest == "S3":
+            hls_flags = staged_hls_flags(hls_flags)
+        elif dest == "MEDIAPACKAGE":
+            try:
+                remote = mediapackage_target(channel_config.get("mediapackage_url", ""),
+                                             channel_config.get("mediapackage_user", ""),
+                                             channel_config.get("mediapackage_password", ""))
+            except ValueError as e:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return {"success": False, "error": str(e)}
+            # MediaPackage keeps its own window; there is nothing local to delete.
+            hls_flags = "+".join(f for f in hls_flags.split("+") if f and f != "delete_segments") or "append_list"
         ffmpeg_cmd = build_live_hls_command(
             input_url=source_url,
             output_dir=output_dir,
@@ -320,12 +410,14 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             ffmpeg_path=ffmpeg_path,
             input_type=input_type,
             loop_input=loop_active,
+            remote=remote,
         )
 
     safe_name = _sanitize_filename(name)
+    os.makedirs(_LOGS_DIR, exist_ok=True)
     log_path = os.path.join(_LOGS_DIR, f"{safe_name}_live.log")
     _channel_log_paths[channel_id] = log_path
-    logging.info(f"[LIVE:{name}] FFmpeg cmd: {' '.join(ffmpeg_cmd)}")
+    logging.info(f"[LIVE:{name}] FFmpeg cmd: {redact(' '.join(ffmpeg_cmd))}")
     logging.info(f"[LIVE:{name}] FFmpeg log: {log_path}")
 
     # Start S3 watcher
@@ -335,15 +427,21 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         bucket, s3_prefix = effective_s3_location(channel_config, name)
         try:
             s3_client = build_s3_client()
-            observer, handler, periodic = start_live_upload_watcher(output_dir, bucket, s3_prefix, s3_client)
-            logging.info(f"[LIVE:{name}] S3 watcher started: s3://{bucket}/{s3_prefix}")
+            observer, handler, periodic = start_live_upload_watcher(
+                output_dir, bucket, s3_prefix, s3_client, delete_after_upload=True)
+            logging.info(f"[LIVE:{name}] Uploading to s3://{bucket}/{s3_prefix} "
+                         f"(segments deleted locally once uploaded)")
         except Exception as e:
-            logging.error(f"[LIVE:{name}] S3 watcher start failed: {e}")
+            # Without the uploader, segments would pile up on this server and never reach
+            # S3: refuse to start instead.
+            logging.error(f"[LIVE:{name}] S3 uploader could not start: {e}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return {"success": False, "error": f"S3 upload could not start: {e}"}
 
     # For fMP4/AV1 output we use bare filenames, so run ffmpeg with cwd=output
     # dir (see build_live_hls_command) — this keeps the init segment and media
     # segments together regardless of OS path separators.
-    ff_cwd = output_dir if (output_type == "HLS" and variants_use_av1(variants)) else None
+    ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants) or dest == "MEDIAPACKAGE")) else None
     from logging_setup import rotate_channel_log
     rotate_channel_log(log_path)
     with open(log_path, "w") as log_f:
@@ -403,9 +501,13 @@ def _build_live_playback_url(config: dict) -> str:
 
 
 def _stop_watchers(pinfo: dict):
+    """Stop the S3 uploader after one last sweep, so the final segment and the final
+    playlist reach S3 before the staging directory is deleted."""
     try:
         if pinfo.get("periodic"):
             pinfo["periodic"].stop()
+            pinfo["periodic"].settle = 0
+            pinfo["periodic"].scan_once()
         if pinfo.get("handler"):
             pinfo["handler"].stop()
         if pinfo.get("observer") and pinfo["observer"].is_alive():
@@ -541,8 +643,6 @@ def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:
         pinfo["manual_stop"] = True
         pinfo["loop"] = False
 
-        _stop_watchers(pinfo)
-
         try:
             process.terminate()
             process.wait(timeout=10)
@@ -551,6 +651,9 @@ def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:
             process.wait()
         except Exception as e:
             logging.error(f"[LIVE:{name}] Stop error: {e}")
+
+        # After FFmpeg has exited, so its last segment and playlist are complete.
+        _stop_watchers(pinfo)
 
         pinfo["status"] = "STOPPED"
 

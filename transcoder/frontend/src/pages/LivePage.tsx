@@ -278,6 +278,10 @@ export function LivePage({
                     onChange={(v) => setOutput({ ...output, s3_path: v })} />
                   <TextInput label="CloudFront domain" mono value={output.s3_cloudfront_domain} placeholder="Environment default"
                     onChange={(v) => setOutput({ ...output, s3_cloudfront_domain: v })} />
+                  <p className="text-small text-ink-muted md:col-span-3">
+                    Each segment is uploaded the moment it is complete and deleted from the server; only the
+                    playlists stay there while the channel runs.
+                  </p>
                 </FieldGrid>
               )}
               {dest === 'LOCAL' && (
@@ -297,6 +301,9 @@ export function LivePage({
                     placeholder={edit?.passwordSet ? '•••••••• (unchanged)' : ''}
                     hint={edit?.passwordSet ? 'Leave blank to keep the stored password.' : undefined}
                     onChange={(v) => setOutput({ ...output, mediapackage_password: v })} />
+                  <p className="text-small text-ink-muted md:col-span-3">
+                    The channel is pushed straight to this ingest URL (HTTP PUT); nothing is written on the server.
+                  </p>
                 </FieldGrid>
               )}
               <SubSection title="HLS packaging">

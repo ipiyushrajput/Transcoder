@@ -157,6 +157,22 @@ Alert on any of these:
 | "Local output must be inside …" | LOCAL paths are relative to `TRANSCODER_OUTPUT_ROOT` — give `news/channel-1`, not an absolute path elsewhere |
 | 507 on start | Free space on `/var/lib/transcoder` (old LOCAL outputs, or grow the volume) |
 | `/transcoder` 404 from the ALB | The listener rule needs both `/transcoder` and `/transcoder/*` |
+| UI loads but every `/transcoder/api/*` is **502**; the rail says "API cannot be reached" | The backend is not running: `journalctl -u transcoder-backend -n 50`. `install.sh` now refuses to start a backend whose configuration cannot work, and prints its last log lines if it does not come up |
+| `PermissionError … /opt/transcoder/backend/logs` (crash loop) | A writable path outside `/var/lib/transcoder`. Fixed: the defaults are under `/var/lib/transcoder`, `install.sh` adds the directory keys and refuses paths elsewhere. Re-run `sudo deploy/install.sh` |
+| `install.sh` asks for DB settings on a `local` test box | `TRANSCODER_ENV=local` runs on sqlite without any DB settings; check with `sudo -u transcoder /opt/transcoder/backend/.venv/bin/python -m config check` (run in `/opt/transcoder/backend`) |
+
+### Where output lives
+
+| Destination | On this server |
+|---|---|
+| Server directory (LOCAL) | Kept under `TRANSCODER_OUTPUT_ROOT` until you delete it |
+| Amazon S3 — VOD | Built in the job's work directory, uploaded once final, then deleted. A failed upload **fails the job** (with the reason) instead of losing the output |
+| Amazon S3 — live | Each segment is uploaded as soon as FFmpeg finishes it and deleted at once; only the playlists stay while the channel runs; the staging directory is removed on stop (after the last segment is uploaded) |
+| MediaPackage — live | Pushed straight to the ingest URL with HTTP PUT; nothing is written here. The ingest password is in FFmpeg's URL (digest auth) and masked in every log |
+| RTMP re-stream | Pushed to the RTMP URL; nothing is written here |
+
+Uploaded objects carry their Content-Type (`application/vnd.apple.mpegurl`, `video/mp2t`,
+`video/iso.segment`, `video/mp4`, `text/vtt`); live playlists have `Cache-Control: max-age=1`.
 
 ## 6. Verifying an environment
 

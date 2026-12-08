@@ -185,8 +185,11 @@ def reconcile_jobs(settings, session_factory, start_live=None) -> dict:
 def on_startup(settings) -> None:
     """Run once per process, after the database is up."""
     import database
-    cleanup_work_dir(settings)
-    prune_logs(settings)
+    for step in (cleanup_work_dir, prune_logs):
+        try:
+            step(settings)
+        except OSError as e:  # an unreadable directory is reported by /api/health
+            logging.warning(f"Startup: {step.__name__} skipped: {e}")
     if database.SessionLocal is not None:
         try:
             reconcile_jobs(settings, database.SessionLocal)

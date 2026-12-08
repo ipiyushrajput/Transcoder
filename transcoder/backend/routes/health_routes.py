@@ -67,6 +67,17 @@ def _disk(settings) -> dict:
             f"Only {free / 1024 ** 3:.1f} GB free in {settings.work_dir}; new jobs are refused."}
 
 
+def _directories(settings) -> dict:
+    from config import writable_dir
+    paths = {"data": settings.data_dir, "work": settings.work_dir, "logs": settings.log_dir}
+    if settings.output_root is not None:
+        paths["output"] = settings.output_root
+    bad = [f"{k}={v}" for k, v in paths.items() if not writable_dir(v)]
+    return {"ok": not bad, "paths": {k: str(v) for k, v in paths.items()},
+            "detail": "" if not bad else
+            "Not writable by the service: " + ", ".join(bad) + ". On a server they must be under /var/lib/transcoder."}
+
+
 def _running() -> dict:
     from vod_transcoder import list_active_vod_jobs
     from live_transcoder import list_active_live_channels
@@ -89,6 +100,7 @@ def health():
         "ffprobe": _tool_version(s.ffprobe_path),
         "av1": {"ok": True, "available": sorted(av1) if av1 is not None else None},
         "disk": _disk(s),
+        "directories": _directories(s),
     }
     if checks["database"]["ok"] is False:
         checks["schema"] = {"ok": False, "detail": "Database unavailable."}

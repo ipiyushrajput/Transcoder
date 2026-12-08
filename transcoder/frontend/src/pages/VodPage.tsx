@@ -225,6 +225,10 @@ export function VodPage({
                 onChange={(v) => setOutput({ ...output, s3_path: v })} />
               <TextInput label="CloudFront domain" mono value={output.s3_cloudfront_domain} placeholder="Environment default"
                 onChange={(v) => setOutput({ ...output, s3_cloudfront_domain: v })} />
+              <p className="text-small text-ink-muted md:col-span-3">
+                The package is built on the server, uploaded once it is complete, then deleted there. If the
+                upload fails the job fails — output is never kept on the server.
+              </p>
             </FieldGrid>
           ) : (
             <TextInput

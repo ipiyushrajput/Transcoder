@@ -19,7 +19,7 @@ from esam_processor import (
     parse_variant_segments,
     remap_esam_events_for_merged_clips,
 )
-from s3_uploader import (build_s3_client, start_live_upload_watcher, upload_directory_to_s3,
+from s3_uploader import (build_s3_client, upload_directory_to_s3,
                          effective_s3_location, s3_playback_url)
 from config import get_settings
 from subtitle_processor import (
@@ -39,7 +39,8 @@ _job_log_paths = {}  # job_id -> log_path (survives job cleanup for log retrieva
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _LOGS_DIR = str(get_settings().log_dir)
-os.makedirs(_LOGS_DIR, exist_ok=True)
+# Created lazily (at job start): an unwritable directory must not stop the API from
+# importing; /api/health reports it instead.
 
 
 def _sanitize_filename(name: str) -> str:
@@ -534,6 +535,7 @@ def start_vod_job(job_config: dict, db_update_callback=None) -> dict:
     os.makedirs(output_dir, exist_ok=True)
 
     safe_name = _sanitize_filename(name)
+    os.makedirs(_LOGS_DIR, exist_ok=True)
     log_path = os.path.join(_LOGS_DIR, f"{safe_name}.log")
     _job_log_paths[job_id] = log_path
     from logging_setup import rotate_channel_log
@@ -611,15 +613,10 @@ def _run_vod_pipeline(job_id: str, db_update_callback=None):
         total_output_duration = sum(max(0.0, e - s) for s, e in clips_sec) or duration
         pinfo["total_output_duration"] = total_output_duration
 
-        # S3 watcher for real-time upload of segments as they appear.
+        # S3: the package is built in the job's work directory and uploaded once it is final
+        # (after ESAM injection and playlist rewriting), then the work directory is deleted.
+        # Uploading while FFmpeg writes would publish half-written segments and draft playlists.
         dest = job_config.get("output_destination", "LOCAL").upper()
-        if dest == "S3":
-            try:
-                s3_client = build_s3_client()
-                observer, handler, periodic = start_live_upload_watcher(
-                    output_dir, *effective_s3_location(job_config, name), s3_client)
-            except Exception as e:
-                _clog(log_path, "ERROR", f"[VOD:{name}] S3 watcher failed: {e}")
 
         if output_type != "HLS":
             # MP4: single encode of the first clip range.
@@ -634,19 +631,16 @@ def _run_vod_pipeline(job_id: str, db_update_callback=None):
         if pinfo.get("cancel"):
             status = "STOPPED"
         else:
+            if dest == "S3":
+                pinfo["progress_pct"] = 99
+                bucket, prefix = effective_s3_location(job_config, name)
+                _clog(log_path, "INFO", f"[VOD:{name}] Uploading to s3://{bucket}/{prefix}/")
+                # Raises on any file that did not arrive: the job then FAILS rather than
+                # reporting success for output that only ever existed on this server.
+                cnt = upload_directory_to_s3(output_dir, bucket, prefix, build_s3_client())
+                _clog(log_path, "INFO", f"[VOD:{name}] S3 upload complete: {cnt} files")
             status = "COMPLETED"
             pinfo["progress_pct"] = 100
-
-        # Stop watcher and do a final sweep upload.
-        _stop_watchers(observer, handler, periodic)
-        if dest == "S3" and status == "COMPLETED":
-            try:
-                client = s3_client or build_s3_client()
-                cnt = upload_directory_to_s3(output_dir, *effective_s3_location(job_config, name),
-                                             client)
-                _clog(log_path, "INFO", f"[VOD:{name}] Final S3 upload: {cnt} files")
-            except Exception as e:
-                _clog(log_path, "ERROR", f"[VOD:{name}] Final S3 upload error: {e}")
 
     except Exception as e:
         _clog(log_path, "ERROR", f"[VOD:{name}] Pipeline error: {e}")

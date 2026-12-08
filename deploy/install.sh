@@ -144,6 +144,32 @@ if [ ! -f "$PREFIX/backend/.env" ]; then
       -e "s|^TRANSCODER_BASE_PATH=.*|TRANSCODER_BASE_PATH=${BASE_PATH}|" \
       "$PREFIX/backend/.env.example" > "$PREFIX/backend/.env"
 fi
+# A .env edited on Windows carries CRLF line ends, which make "sqlite" read as "sqlite\r".
+sed -i 's/\r$//' "$PREFIX/backend/.env"
+
+# Every writable path must be inside $DATA_DIR: the systemd unit lets the service write there
+# and nowhere else (ReadWritePaths), and /opt/transcoder is root's. Missing keys are added;
+# a path elsewhere is refused before it can crash the service at boot.
+env_value() { sed -n "s/^$1=//p" "$PREFIX/backend/.env" | tail -n1 | sed -E 's/^["'"'"']//; s/["'"'"']$//'; }
+ensure_dir_key() {
+  local key="$1" default="$2" value
+  value="$(env_value "$key")"
+  if [ -z "$value" ]; then
+    printf '\n# Added by install.sh: the service may write only under %s.\n%s=%s\n' "$DATA_DIR" "$key" "$default" >> "$PREFIX/backend/.env"
+    log "Set $key=$default in .env"
+  else
+    case "$value" in
+      "$DATA_DIR"|"$DATA_DIR"/*) ;;
+      *) fail "$key=$value in $PREFIX/backend/.env is outside $DATA_DIR. The service can only write under $DATA_DIR — remove the line (the default is $default) or point it inside $DATA_DIR." ;;
+    esac
+  fi
+}
+ensure_dir_key TRANSCODER_DATA_DIR "$DATA_DIR"
+ensure_dir_key TRANSCODER_WORK_DIR "$DATA_DIR/work"
+ensure_dir_key TRANSCODER_LOG_DIR "$DATA_DIR/logs"
+ensure_dir_key TRANSCODER_OUTPUT_ROOT "$DATA_DIR/output"
+mkdir -p "$DATA_DIR/work" "$DATA_DIR/output" "$DATA_DIR/logs"
+
 # Code is root's (the service cannot change it); .env is readable by the service user only;
 # $DATA_DIR is the service's own.
 chown -R root:root "$PREFIX/backend"
@@ -151,24 +177,21 @@ chown root:transcoder "$PREFIX/backend/.env"
 chmod 640 "$PREFIX/backend/.env"
 chown -R transcoder:transcoder "$DATA_DIR"
 
-# A .env that still lacks its database settings counts as not filled in yet.
-env_value() { sed -n "s/^$1=//p" "$PREFIX/backend/.env" | tail -n1; }
-if [ "$NEW_ENV" -eq 0 ] && [ "$(env_value DB_ENGINE)" != sqlite ]; then
-  for key in DB_HOST DB_USER DB_PASSWORD; do
-    if [ -z "$(env_value "$key")" ]; then NEW_ENV=1; note "$key is empty in $PREFIX/backend/.env."; fi
-  done
-fi
-env_name="$(env_value TRANSCODER_ENV)"
-log "Environment: ${env_name:-local}"
-if [ "$NEW_ENV" -eq 1 ]; then
-  note "$PREFIX/backend/.env is not filled in. Set TRANSCODER_ENV (dev/stg/prd), the DB_* values,"
-  note "S3_BUCKET/S3_PREFIX/S3_REGION/CLOUDFRONT_DOMAIN, then run: sudo deploy/install.sh"
-  note "(the backend is not started until .env is filled in)."
-fi
-
 run_as_service_user() { (cd "$PREFIX/backend" && runuser -u transcoder -- "$@"); }
 
-if [ "$NEW_ENV" -eq 0 ]; then
+# The application decides whether its configuration can work (python -m config check): the
+# same code the service runs, so what passes here starts there. TRANSCODER_ENV=local needs no
+# database server (sqlite in $DATA_DIR); dev/stg/prd need MySQL.
+log "Checking the configuration"
+CONFIG_OK=1
+if ! run_as_service_user "$PREFIX/backend/.venv/bin/python" -m config check; then
+  CONFIG_OK=0
+fi
+if [ "$NEW_ENV" -eq 1 ] && [ "$CONFIG_OK" -eq 0 ]; then
+  note "$PREFIX/backend/.env was written from the template; fill in what is listed above."
+fi
+
+if [ "$CONFIG_OK" -eq 1 ]; then
   log "Applying database migrations"
   # config.py reads backend/.env itself, so nothing is passed on the command line.
   run_as_service_user "$PREFIX/backend/.venv/bin/python" -m migrations upgrade ||
@@ -184,7 +207,7 @@ chmod 644 "$LOGROTATE"
 if [ "$HAVE_SYSTEMD" -eq 1 ]; then
   systemctl daemon-reload
   systemctl enable "$SERVICE" >/dev/null
-  if [ "$NEW_ENV" -eq 0 ]; then systemctl restart "$SERVICE"; fi
+  if [ "$CONFIG_OK" -eq 1 ]; then systemctl restart "$SERVICE"; else systemctl stop "$SERVICE" 2>/dev/null || true; fi
 else
   note "systemd is not running here; start the backend with:"
   note "  cd $PREFIX/backend && runuser -u transcoder -- .venv/bin/gunicorn -c gunicorn.conf.py wsgi:app"
@@ -222,9 +245,12 @@ if [ "$HAVE_SYSTEMD" -eq 1 ]; then systemctl reload nginx; else nginx -s reload 
 sleep 2
 
 # --- result --------------------------------------------------------------------------------------
-if [ "$NEW_ENV" -eq 1 ]; then
-  log "Installed. Fill in $PREFIX/backend/.env and run this script again to migrate and start."
-  exit 0
+site="$(curl -fsS "http://127.0.0.1:${FRONTEND_PORT}${BASE_PATH}/healthz" 2>/dev/null || echo 'not answering')"
+
+if [ "$CONFIG_OK" -eq 0 ]; then
+  log "Installed, but the backend was not started: fix the problems listed under 'Checking the configuration' in $PREFIX/backend/.env, then run: sudo deploy/install.sh"
+  echo "    site     http://127.0.0.1:${FRONTEND_PORT}${BASE_PATH}/healthz -> ${site}"
+  exit 1
 fi
 
 status="not answering"
@@ -237,8 +263,12 @@ if [ "$HAVE_SYSTEMD" -eq 1 ]; then
     fi
     sleep 2
   done
+  if [ "$status" = "not answering" ]; then
+    echo
+    journalctl -u "$SERVICE" -n 30 --no-pager 2>/dev/null || true
+    fail "The backend did not start (its last log lines are above). Fix the cause, then: sudo systemctl restart $SERVICE"
+  fi
 fi
-site="$(curl -fsS "http://127.0.0.1:${FRONTEND_PORT}${BASE_PATH}/healthz" 2>/dev/null || echo 'not answering')"
 
 log "Done"
 echo "    backend  http://127.0.0.1:${BACKEND_PORT}/api/health   -> ${status}"

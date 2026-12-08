@@ -1,3 +1,4 @@
 # Tests and tooling. Install with: pip install -r requirements.txt -r requirements-dev.txt
 pytest==8.3.3
 ruff==0.8.4
+moto[s3,server]==5.0.22

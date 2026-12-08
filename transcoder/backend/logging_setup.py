@@ -33,7 +33,10 @@ def configure_logging(settings) -> None:
     global _CONFIGURED
     if _CONFIGURED:
         return
-    settings.log_dir.mkdir(parents=True, exist_ok=True)
+    from config import writable_dir
+    # Never let an unwritable log directory stop the API from booting: log to stdout
+    # (journald) regardless, and let /api/health report the directory as a problem.
+    log_dir_ok = writable_dir(settings.log_dir)
 
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -44,16 +47,23 @@ def configure_logging(settings) -> None:
     if settings.is_local:
         text = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
         stream.setFormatter(text)
-        file_handler = RotatingFileHandler(settings.log_dir / "transcoder.log",
-                                           maxBytes=50 * 1024 * 1024, backupCount=10)
-        file_handler.setFormatter(text)
-        root.addHandler(file_handler)
+        if log_dir_ok:
+            file_handler = RotatingFileHandler(settings.log_dir / "transcoder.log",
+                                               maxBytes=50 * 1024 * 1024, backupCount=10)
+            file_handler.setFormatter(text)
+            root.addHandler(file_handler)
     else:
         stream.setFormatter(JsonFormatter())
     root.addHandler(stream)
 
     # Request lines are nginx's job; werkzeug's would duplicate them.
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    if not log_dir_ok:
+        logging.error(f"Log directory {settings.log_dir} is not writable; channel logs cannot be "
+                      f"written and jobs will fail until TRANSCODER_LOG_DIR points somewhere this "
+                      f"service may write (on a server: under /var/lib/transcoder).")
+    if getattr(settings, "db_note", ""):
+        logging.info(settings.db_note)
     _CONFIGURED = True
 
 

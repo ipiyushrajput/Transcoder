@@ -22,6 +22,12 @@ except ImportError:  # pragma: no cover - python-dotenv is in requirements.txt
 
 BACKEND_ROOT = Path(__file__).resolve().parent
 
+# The data tree deploy/install.sh creates and the systemd unit lets the service write
+# (ReadWritePaths). When it exists, it is the default for every writable path, so a server
+# whose .env names no directories still writes only where it is allowed to — whatever
+# TRANSCODER_ENV says. A laptop without it keeps backend/var.
+SERVER_DATA_DIR = Path("/var/lib/transcoder")
+
 
 @dataclass(frozen=True)
 class Environment:
@@ -118,6 +124,8 @@ class Settings:
     db_name: str
     db_pool_size: int
     db_create_database: bool
+    # Why the engine differs from DB_ENGINE (e.g. local without credentials -> sqlite).
+    db_note: str
 
     # Directories
     data_dir: Path
@@ -176,6 +184,35 @@ class Settings:
                 f"@{self.db_host}:{self.db_port}/")
 
 
+def writable_dir(path: Path) -> bool:
+    """Create `path` if needed and report whether this process can write in it."""
+    try:
+        Path(path).mkdir(parents=True, exist_ok=True)
+        return os.access(path, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def config_problems(s: "Settings") -> list:
+    """What stops this configuration from working, in plain words. Empty = ready."""
+    problems = []
+    if s.db_engine == "mysql":
+        missing = [k for k, v in (("DB_HOST", s.db_host), ("DB_USER", s.db_user),
+                                  ("DB_PASSWORD", s.db_password), ("DB_NAME", s.db_name)) if not v]
+        if missing:
+            problems.append(f"TRANSCODER_ENV={s.env} needs MySQL: set {', '.join(missing)} in backend/.env "
+                            f"(only TRANSCODER_ENV=local may run without a database server).")
+    dirs = [("TRANSCODER_DATA_DIR", s.data_dir), ("TRANSCODER_WORK_DIR", s.work_dir),
+            ("TRANSCODER_LOG_DIR", s.log_dir)]
+    if s.output_root is not None:
+        dirs.append(("TRANSCODER_OUTPUT_ROOT", s.output_root))
+    for key, path in dirs:
+        if not writable_dir(path):
+            problems.append(f"{key}={path} is not writable by this user. On a server it must be "
+                            f"under {SERVER_DATA_DIR} (the service may write nowhere else).")
+    return problems
+
+
 def load_settings(env_file: Optional[Path] = None) -> Settings:
     """Read settings from the process environment, after loading `backend/.env`.
 
@@ -197,7 +234,8 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
     cors = tuple(o.strip().rstrip("/") for o in cors_raw.split(",") if o.strip()) \
         if cors_raw else row.cors_origins
 
-    data_dir = _path("TRANSCODER_DATA_DIR", BACKEND_ROOT / "var")
+    default_data = SERVER_DATA_DIR if SERVER_DATA_DIR.is_dir() else BACKEND_ROOT / "var"
+    data_dir = _path("TRANSCODER_DATA_DIR", default_data)
     output_root_raw = _str("TRANSCODER_OUTPUT_ROOT")
     if output_root_raw:
         output_root = _path("TRANSCODER_OUTPUT_ROOT", data_dir / "output")
@@ -205,9 +243,16 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         # Deployed environments always confine LOCAL output; a developer's machine does not.
         output_root = None if local else data_dir / "output"
 
-    db_engine = _str("DB_ENGINE", "mysql").lower()
+    db_engine = _str("DB_ENGINE", "mysql").lower().strip("\"'")
     if db_engine not in ("mysql", "sqlite"):
         raise ValueError(f"DB_ENGINE={db_engine!r}; expected mysql or sqlite.")
+    db_note = ""
+    has_mysql_credentials = bool(_str("DB_USER")) and bool(os.environ.get("DB_PASSWORD") or os.environ.get("DB_PASS"))
+    if db_engine == "mysql" and local and not has_mysql_credentials:
+        # A local run needs no database server: without MySQL credentials it uses a sqlite
+        # file in the data directory. dev/stg/prd never fall back — they must reach MySQL.
+        db_engine = "sqlite"
+        db_note = "TRANSCODER_ENV=local without DB_USER/DB_PASSWORD: using sqlite in the data directory."
 
     return Settings(
         env=env,
@@ -226,9 +271,10 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         # Only a developer's own MySQL is created on demand; RDS databases are pre-created
         # and the application user has no CREATE DATABASE privilege.
         db_create_database=_bool("DB_CREATE_DATABASE", local),
+        db_note=db_note,
         data_dir=data_dir,
         work_dir=_path("TRANSCODER_WORK_DIR", data_dir / "work"),
-        log_dir=_path("TRANSCODER_LOG_DIR", BACKEND_ROOT / "logs"),
+        log_dir=_path("TRANSCODER_LOG_DIR", data_dir / "logs"),
         output_root=output_root,
         ffmpeg_path=_str("FFMPEG_PATH", "ffmpeg"),
         ffprobe_path=_str("FFPROBE_PATH", "ffprobe"),
@@ -261,3 +307,36 @@ def get_settings() -> Settings:
 def reset_settings() -> None:
     """Forget the cached settings (tests change the environment between cases)."""
     _cached_settings.cache_clear()
+
+
+def _cli(argv=None) -> int:
+    """`python -m config check` — the effective configuration (no secrets) and its problems.
+    deploy/install.sh runs it to decide whether the service can start."""
+    import sys
+    args = argv if argv is not None else sys.argv[1:]
+    if (args[:1] or ["check"])[0] != "check":
+        print("usage: python -m config check", file=sys.stderr)
+        return 2
+    try:
+        s = load_settings()
+    except ValueError as e:
+        print(f"error: {e}")
+        return 1
+    print(f"environment : {s.env}  ({s.public_origin}{s.base_path}/)")
+    db = (f"mysql {s.db_user or '?'}@{s.db_host}:{s.db_port}/{s.db_name}" if s.db_engine == "mysql"
+          else f"sqlite {s.data_dir / 'transcoder.db'}")
+    print(f"database    : {db}")
+    if s.db_note:
+        print(f"              note: {s.db_note}")
+    print(f"directories : data={s.data_dir} work={s.work_dir} logs={s.log_dir} "
+          f"output={s.output_root or '(any path)'}")
+    print(f"s3          : bucket={s.s3_bucket or '(none)'} prefix={s.s3_prefix or '(none)'} "
+          f"cloudfront={s.cloudfront_domain or '(none)'}")
+    problems = config_problems(s)
+    for p in problems:
+        print(f"problem     : {p}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())
