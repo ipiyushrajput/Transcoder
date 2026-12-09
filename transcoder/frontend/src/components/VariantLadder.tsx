@@ -79,7 +79,7 @@ export function VariantLadder({
   }
 
   const templateOptions = [
-    { value: '', label: '— Choose a template —' },
+    { value: '', label: 'Choose a template' },
     ...Object.entries(templates.data ?? {}).map(([k, t]) => ({ value: k, label: t.label })),
   ]
 
@@ -92,7 +92,7 @@ export function VariantLadder({
           value={template}
           onChange={applyTemplate}
           options={templateOptions}
-          hint={templates.isError ? 'Templates could not be loaded.' : 'Fills the ladder; every value stays editable.'}
+          hint={templates.isError ? 'Templates could not be loaded' : undefined}
         />
         <div className="flex-1" />
         <button
@@ -112,7 +112,7 @@ export function VariantLadder({
         <div className="rounded-tile border border-dashed border-surface-lineStrong">
           <EmptyState
             title="No renditions yet"
-            detail="Choose a template to fill the ladder, or add renditions one at a time."
+            detail="Choose a template or add a rendition."
           />
         </div>
       ) : (
@@ -266,7 +266,7 @@ function VariantEditor({
   const [customAb, setCustomAb] = useState(!presetAb)
 
   const codecOptions = VIDEO_CODECS.map((c) =>
-    c.value === 'av1' && av1Unavailable ? { ...c, label: `${c.label} — not available on this server`, disabled: true } : c,
+    c.value === 'av1' && av1Unavailable ? { ...c, label: `${c.label} (not on this server)`, disabled: true } : c,
   )
   const profiles = PROFILES[draft.video_codec] ?? PROFILES.libx264
   const crf = draft.rate_control === 'crf' && !av1
@@ -347,7 +347,6 @@ function VariantEditor({
                 ...GOP_SECONDS,
                 { value: CUSTOM, label: 'Custom…' },
               ]}
-              hint="Keyframe interval. Segments and ad cue points always start on a keyframe."
               onChange={(g) => {
                 if (g === CUSTOM) {
                   setCustomGop(true)
@@ -367,7 +366,6 @@ function VariantEditor({
               value={draft.video_format ?? 'source'}
               options={VIDEO_FORMATS.map((f) =>
                 f.value === 'source' && source?.pixFmt ? { ...f, label: `Follow source (${source.pixFmt})` } : f)}
-              hint="Bit depth and range. 10-bit needs H.264 High 10, HEVC Main 10 or AV1."
               onChange={(f) => set('video_format', f)}
             />
           </FieldGrid>
@@ -412,11 +410,11 @@ function VariantEditor({
             )}
             {crf ? (
               <>
-                <NumberInput label="CRF (0–51)" value={draft.crf ?? ''} min={0} max={51} step={0.1}
-                  hint="Lower = better quality. Typical 20–28."
+                <NumberInput label="CRF" value={draft.crf ?? ''} min={0} max={51} step={0.1}
+                  hint="0 to 51, lower is better"
                   onChange={(n) => set('crf', Number.isNaN(n) ? null : n)} />
                 <NumberInput label="Max rate (bps)" value={draft.maxrate ?? ''} min={100} step={100000}
-                  hint={draft.maxrate ? formatBitrate(draft.maxrate) : 'Caps the bitrate (VBV)'}
+                  hint={draft.maxrate ? formatBitrate(draft.maxrate) : undefined}
                   onChange={(n) => set('maxrate', Number.isNaN(n) ? null : n)} />
               </>
             ) : (
@@ -433,11 +431,11 @@ function VariantEditor({
               <>
                 {!crf && (
                   <NumberInput label="Max rate (bps)" value={draft.maxrate ?? ''} min={100} step={100000}
-                    hint="Empty = the bitrate (strict CBR)"
+                    hint="Default: bitrate"
                     onChange={(n) => set('maxrate', Number.isNaN(n) ? null : n)} />
                 )}
                 <NumberInput label="Buffer size (bps)" value={draft.bufsize ?? ''} min={100} step={100000}
-                  hint="Empty = 2 × max rate"
+                  hint="Default: 2 × max rate"
                   onChange={(n) => set('bufsize', Number.isNaN(n) ? null : n)} />
                 <SelectInput label="Profile" value={draft.profile || 'auto'} options={profiles} onChange={(p) => set('profile', p)} />
                 <SelectInput label="Level" value={draft.level || 'auto'} options={LEVELS} onChange={(l) => set('level', l)} />
@@ -446,10 +444,9 @@ function VariantEditor({
                   onChange={(p) => set('preset', p)} />
                 <SelectInput label="Reference frames" value={draft.reference_frames ?? 4} options={REFS} onChange={(r) => set('reference_frames', r)} />
                 <NumberInput label="Threads" value={draft.threads ?? 0} min={0} max={64}
-                  hint="0 = automatic" onChange={(n) => set('threads', Number.isNaN(n) ? 0 : n)} />
+                  hint="0 = auto" onChange={(n) => set('threads', Number.isNaN(n) ? 0 : n)} />
                 <TextInput className="md:col-span-2" label={`Extra ${draft.video_codec === 'libx265' ? 'x265' : 'x264'} params`} mono
                   value={draft.extra_params ?? ''} placeholder="e.g. aq-mode=3:psy-rd=1.0"
-                  hint="Appended to the encoder parameters. key=value pairs separated by ':'."
                   onChange={(v) => set('extra_params', v)} />
               </>
             )}
@@ -513,7 +510,6 @@ function VariantEditor({
               label="Bitrate"
               value={customAb || !presetAb ? -1 : draft.audio_bitrate}
               options={[...AUDIO_BITRATES, { value: -1, label: 'Custom…' }]}
-              hint="Each rendition carries its own audio bitrate."
               onChange={(b) => {
                 if (b === -1) setCustomAb(true)
                 else {
@@ -527,9 +523,6 @@ function VariantEditor({
                 onChange={(n) => set('audio_bitrate', Number.isNaN(n) ? 128000 : n)} />
             )}
           </FieldGrid>
-          <p className="mt-2 text-micro text-ink-muted">
-            Sample rate and channels are set for the whole job under Picture &amp; sound.
-          </p>
         </SubSection>
       </div>
 

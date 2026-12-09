@@ -61,8 +61,10 @@ The instance pulls its inputs; nothing on the internet connects in to it.
 
 ### Paths users and the load balancer call
 
-There is **no application login yet**: restrict access at the ALB / WAF (office and VPN CIDRs
-only) until the Transcoder login is integrated.
+Every path except `/transcoder/healthz` requires a **Self Serve portal login**: the browser's
+`cnamet` cookie (set by the portal on the same host) is checked with
+`POST /selfserve/v1/auth/isAuthenticated`, and a visitor without a valid login is redirected to
+the portal's home page. The check uses the visitor's own cookie, so no credential is needed.
 
 | Path | Answered by | What it is |
 |---|---|---|
@@ -107,7 +109,7 @@ ownership layer that is planned as a later phase.
 | Health check | `GET /transcoder/healthz` → `200`, interval 30 s, healthy 2 / unhealthy 3. **Not** `/transcoder/health` — that one queries the database on every probe |
 | Idle timeout | Default **60 s** is enough (no WebSockets; every API call returns quickly — encodes run in the background) |
 | Stickiness | Not needed (one instance) |
-| Access | Office / VPN CIDRs only, via SG or WAF IP allowlist, until the app login lands |
+| Access | Behind the Self Serve portal login (checked by nginx on the instance). A WAF/IP allowlist is optional extra protection |
 | Extra rule | Deny `/transcoder/api/metrics` from outside the monitoring network (nginx also refuses it for any request that came through the ALB; monitoring scrapes the instance on :8090 directly) |
 
 ## 3. Database — MySQL 8.0 (RDS), one per environment
@@ -192,6 +194,7 @@ own HTTP credentials (kept in `.env`), not IAM.
 | Agreed UDP range | SRT inputs (only if used) |
 | AWS Elemental MediaPackage ingest endpoints (HTTPS) | Live output to MediaPackage |
 | S3 (gateway endpoint) | Output upload |
+| `tvplus-self-serve-<env>.samsungcloud.tv`, HTTPS 443 | The Self Serve login check (`/selfserve/v1/auth/isAuthenticated`) |
 | PyPI, npm registry, Ubuntu mirrors | Installation and upgrades only |
 
 ## 9. Values to send back to the Transcoder team (per environment)

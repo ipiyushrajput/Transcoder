@@ -1,27 +1,25 @@
 /**
- * Live transcoding channel.
- *
- * Same three-step layout as VOD. Opened from Jobs with Edit, the form is bound to that
- * channel: saving updates the existing job in place (same job id) and restarts it — it never
- * creates a second job. Clone seeds a new channel instead.
+ * Live transcoding channel. Opened as /transcoder/live?edit=<job_id>, the form is bound to
+ * that channel: saving updates the same job in place and restarts it, never creating a second
+ * job. ?clone=<job_id> seeds a new channel instead. Saving goes straight to Jobs.
  */
 
-import { useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
-import type { EncodeOptions, LiveInputForm, LiveOutputForm, LivePrefill, SourceInfo, StartResult, Variant } from '../api/types'
+import type { EncodeOptions, LiveInputForm, LiveOutputForm, SourceInfo, Variant } from '../api/types'
 import { EncodingOptions } from '../components/EncodingOptions'
 import { CollapsibleCard } from '../components/CollapsibleCard'
 import { InputUrlField } from '../components/InputUrlField'
 import { PageBody, PageHeader } from '../components/layout/PageHeader'
-import { Modal } from '../components/Modal'
 import { VariantLadder } from '../components/VariantLadder'
-import { InlineAlert, LiveChip, SegmentedControl, Spinner } from '../components/ui'
+import { InlineAlert, SegmentedControl, Spinner } from '../components/ui'
 import { CheckboxField, FieldGrid, NumberInput, SelectInput, SubSection, TextInput } from '../components/ui/forms'
-import { IconLive, IconRefresh, IconStop } from '../components/ui/icons'
+import { IconLive, IconRefresh } from '../components/ui/icons'
 import { shortId } from '../lib/format'
+import { guardUnsaved, leaveForJobs, readParam } from '../lib/nav'
 import { sourceInfoFromProbe } from '../lib/variant'
 import {
+  buildLivePrefill,
   DEFAULT_ENCODE_OPTIONS,
   INPUT_PLACEHOLDERS,
   LIVE_DEFAULT_INPUT,
@@ -30,18 +28,10 @@ import {
   LIVE_INPUT_TYPES,
   LIVE_PRESETS,
 } from '../lib/prefill'
-import { StartedDetails } from './VodPage'
 
 type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length', string>>
 
-export function LivePage({
-  prefill,
-  onOpenJobs,
-}: {
-  prefill: { data: LivePrefill; token: number } | null
-  onOpenJobs: () => void
-}) {
-  const queryClient = useQueryClient()
+export function LivePage() {
   const [input, setInput] = useState<LiveInputForm>(LIVE_DEFAULT_INPUT)
   const [output, setOutput] = useState<LiveOutputForm>(LIVE_DEFAULT_OUTPUT)
   const [variants, setVariants] = useState<Variant[]>([])
@@ -50,32 +40,42 @@ export function LivePage({
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [result, setResult] = useState<(StartResult & { updated?: boolean; id: string }) | null>(null)
   // Edit binds the form to an existing job; null = a new channel.
   const [edit, setEdit] = useState<{ jobId: string; wasRunning: boolean; passwordSet: boolean } | null>(null)
   const [cloneNote, setCloneNote] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [saved, setSaved] = useState(false)
 
+  const current = JSON.stringify([input, output, variants, options])
+  const baseline = useRef(current)
+  const dirty = !saved && current !== baseline.current
+  useEffect(() => guardUnsaved(dirty), [dirty])
+
+  // ?edit=<id> or ?clone=<id>: load that channel into the form.
   useEffect(() => {
-    if (!prefill) return
-    const p = prefill.data
-    setInput(p.input)
-    setOutput(p.output)
-    setVariants(p.variants)
-    setOptions(p.options)
-    setSource(null)
-    setErrors({})
-    setSubmitError('')
-    if (p.mode === 'edit' && p.jobId) {
-      setEdit({ jobId: p.jobId, wasRunning: p.wasRunning, passwordSet: p.passwordSet })
-      setCloneNote('')
-    } else {
-      setEdit(null)
-      setCloneNote(
-        `Cloned from “${p.input.channel_name}”. Starting creates a new channel.` +
-          (p.passwordSet ? ' Enter the MediaPackage password again — it is never sent back to the browser.' : ''),
-      )
-    }
-  }, [prefill])
+    const search = window.location.search
+    const editId = readParam(search, 'edit')
+    const id = editId ?? readParam(search, 'clone')
+    if (!id) return
+    setLoading(true)
+    api.getJob(id)
+      .then((job) => {
+        const p = buildLivePrefill(job, editId ? 'edit' : 'clone')
+        setInput(p.input)
+        setOutput(p.output)
+        setVariants(p.variants)
+        setOptions(p.options)
+        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options])
+        if (p.mode === 'edit' && p.jobId) {
+          setEdit({ jobId: p.jobId, wasRunning: p.wasRunning, passwordSet: p.passwordSet })
+        } else {
+          setCloneNote(`Copy of ${p.input.channel_name}` +
+            (p.passwordSet ? '. Enter the MediaPackage password again.' : ''))
+        }
+      })
+      .catch((e) => setSubmitError((e as Error).message))
+      .finally(() => setLoading(false))
+  }, [])
 
   const reset = () => {
     setInput(LIVE_DEFAULT_INPUT)
@@ -87,6 +87,8 @@ export function LivePage({
     setSubmitError('')
     setEdit(null)
     setCloneNote('')
+    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS])
+    window.history.replaceState(null, '', window.location.pathname)
   }
 
   const validate = (): boolean => {
@@ -114,35 +116,20 @@ export function LivePage({
       variants,
     }
     try {
+      let id: string
       if (edit) {
-        const r = await api.updateLive({ ...payload, channel_id: edit.jobId })
-        setResult({ ...r, updated: true, id: edit.jobId })
+        await api.updateLive({ ...payload, channel_id: edit.jobId })
+        id = edit.jobId
       } else {
         const r = await api.startLive(payload)
-        setResult({ ...r, id: r.channel_id ?? '' })
+        id = r.channel_id ?? ''
       }
-      setCloneNote('')
-      void queryClient.invalidateQueries({ queryKey: ['jobs'] })
+      setSaved(true)
+      leaveForJobs(id)
     } catch (e) {
       setSubmitError((e as Error).message)
     } finally {
       setSubmitting(false)
-    }
-  }
-
-  const finish = () => {
-    setResult(null)
-    reset()
-    onOpenJobs()
-  }
-
-  const stopFromDialog = async () => {
-    if (!result?.id) return
-    try {
-      await api.stopLive(result.id)
-    } finally {
-      void queryClient.invalidateQueries({ queryKey: ['jobs'] })
-      finish()
     }
   }
 
@@ -158,13 +145,7 @@ export function LivePage({
     <>
       <PageHeader
         title={edit ? 'Edit live channel' : 'Live transcoding'}
-        subtitle={
-          edit ? (
-            <>Editing job <span className="font-mono">{shortId(edit.jobId)}</span> — saving updates this job, never a copy</>
-          ) : (
-            'RTMP, SRT, HLS or file input → multi-bitrate live HLS, RTMP re-stream or MediaPackage'
-          )
-        }
+        subtitle={edit ? <span className="font-mono">{shortId(edit.jobId)}</span> : undefined}
         status={edit ? <span className="chip-violet">Editing</span> : undefined}
         actions={
           <>
@@ -180,12 +161,9 @@ export function LivePage({
         }
       />
       <PageBody>
-        {edit && (
-          <InlineAlert tone="info">
-            {edit.wasRunning
-              ? 'This channel is running. Saving stops it, applies these settings to the same job and restarts it — the stream pauses for a moment.'
-              : 'Saving applies these settings to the same job and starts it.'}
-          </InlineAlert>
+        {loading && <div className="flex justify-center py-6"><Spinner label="Loading channel" /></div>}
+        {edit?.wasRunning && (
+          <InlineAlert tone="info">Saving restarts the running channel.</InlineAlert>
         )}
         {cloneNote && <InlineAlert tone="info">{cloneNote}</InlineAlert>}
         {errorCount > 0 && (
@@ -195,7 +173,7 @@ export function LivePage({
         )}
         {submitError && <InlineAlert tone="error">{submitError}</InlineAlert>}
 
-        <CollapsibleCard step={1} title="Input" subtitle="The live source">
+        <CollapsibleCard step={1} title="Input">
           <FieldGrid cols={3}>
             <TextInput
               className="md:col-span-2"
@@ -203,7 +181,6 @@ export function LivePage({
               required
               value={input.channel_name}
               placeholder="e.g. Live-News-Channel"
-              hint="Identifies the channel in the Jobs list and names its log file."
               error={errors.channel_name}
               onChange={(v) => setInput({ ...input, channel_name: v })}
             />
@@ -222,34 +199,22 @@ export function LivePage({
             onProbe={(p) => setSource(sourceInfoFromProbe(p))}
             onChange={(v) => setInput({ ...input, input_url: v })}
           />
-          {input.input_type === 'HLS' && (
-            <p className="text-small text-ink-muted">
-              An ABR master playlist is resolved to its highest-resolution variant, which is what the encoder reads.
-            </p>
-          )}
           <div className="space-y-2 border-t border-surface-line pt-4">
             <CheckboxField
               checked={input.loop_input}
               onChange={(v) => setInput({ ...input, loop_input: v })}
               label="Loop input"
-              description="Restart the source from the beginning when it ends, so the channel runs indefinitely. Applies to files and HLS VOD playlists."
+              description="Restart a file or VOD playlist when it ends"
             />
             {input.loop_input && continuous && (
               <InlineAlert tone="info">
-                {input.input_type} is a continuous source and never ends, so looping is not applied.
+                {input.input_type} never ends, so looping does not apply.
               </InlineAlert>
             )}
           </div>
-          {continuous && (
-            <p className="text-small text-ink-muted">
-              {input.input_type === 'RTMP'
-                ? 'Make sure the encoder is already publishing before starting the channel.'
-                : 'SRT needs its UDP port open between this server and the source.'}
-            </p>
-          )}
         </CollapsibleCard>
 
-        <CollapsibleCard step={2} title="Output" subtitle="Where the channel goes">
+        <CollapsibleCard step={2} title="Output">
           <div>
             <p className="field-label">Format</p>
             <SegmentedControl
@@ -282,22 +247,16 @@ export function LivePage({
               {dest === 'S3' && (
                 <FieldGrid cols={3}>
                   <TextInput label="S3 bucket" mono value={output.s3_bucket} placeholder="Environment default"
-                    hint="Leave empty to use this environment's bucket."
                     onChange={(v) => setOutput({ ...output, s3_bucket: v })} />
                   <TextInput label="S3 path" mono value={output.s3_path} placeholder="live/channel-name"
-                    hint="Written under the environment's prefix."
                     onChange={(v) => setOutput({ ...output, s3_path: v })} />
                   <TextInput label="CloudFront domain" mono value={output.s3_cloudfront_domain} placeholder="Environment default"
                     onChange={(v) => setOutput({ ...output, s3_cloudfront_domain: v })} />
-                  <p className="text-small text-ink-muted md:col-span-3">
-                    Each segment is uploaded the moment it is complete and deleted from the server; only the
-                    playlists stay there while the channel runs.
-                  </p>
                 </FieldGrid>
               )}
               {dest === 'LOCAL' && (
                 <TextInput label="Output directory" mono value={output.local_path} placeholder="live/channel-name"
-                  hint="On a deployed server this is relative to its output directory; empty uses the channel name."
+                  hint="Defaults to the channel name"
                   onChange={(v) => setOutput({ ...output, local_path: v })} />
               )}
               {dest === 'MEDIAPACKAGE' && (
@@ -310,21 +269,18 @@ export function LivePage({
                   <TextInput label="Ingest password" type="password" autoComplete="new-password"
                     value={output.mediapackage_password}
                     placeholder={edit?.passwordSet ? '•••••••• (unchanged)' : ''}
-                    hint={edit?.passwordSet ? 'Leave blank to keep the stored password.' : undefined}
+                    hint={edit?.passwordSet ? 'Blank keeps the stored one' : undefined}
                     onChange={(v) => setOutput({ ...output, mediapackage_password: v })} />
-                  <p className="text-small text-ink-muted md:col-span-3">
-                    The channel is pushed straight to this ingest URL (HTTP PUT); nothing is written on the server.
-                  </p>
                 </FieldGrid>
               )}
               <SubSection title="HLS packaging">
                 <FieldGrid cols={4}>
-                  <TextInput label="Master playlist name" mono value={output.master_filename} hint="Without .m3u8"
+                  <TextInput label="Master playlist name" mono value={output.master_filename}
                     onChange={(v) => setOutput({ ...output, master_filename: v })} />
                   <NumberInput label="Segment length (s)" value={output.segment_length} min={1} max={30}
                     error={errors.segment_length}
                     onChange={(n) => setOutput({ ...output, segment_length: n })} />
-                  <NumberInput label="Playlist window" value={output.hls_list_size} min={1} hint="Segments listed"
+                  <NumberInput label="Playlist window" value={output.hls_list_size} min={1}
                     onChange={(n) => setOutput({ ...output, hls_list_size: Number.isNaN(n) ? 6 : n })} />
                   <SelectInput label="HLS flags" value={output.hls_flags} options={LIVE_HLS_FLAGS}
                     onChange={(v) => setOutput({ ...output, hls_flags: v })} />
@@ -335,8 +291,7 @@ export function LivePage({
 
           <SubSection title="Encoder">
             <FieldGrid cols={3}>
-              <SelectInput label="x264/x265 preset" value={output.preset} options={LIVE_PRESETS}
-                hint="Faster presets keep latency and CPU down."
+              <SelectInput label="Encoder preset" value={output.preset} options={LIVE_PRESETS}
                 onChange={(v) => setOutput({ ...output, preset: v })} />
             </FieldGrid>
           </SubSection>
@@ -345,7 +300,6 @@ export function LivePage({
         <CollapsibleCard
           step={3}
           title="Video & audio"
-          subtitle="The rendition ladder"
           status={<span className={variants.length ? 'chip-blue' : 'chip-neutral'}>{variants.length} rendition{variants.length === 1 ? '' : 's'}</span>}
         >
           <VariantLadder mode="live" value={variants} onChange={setVariants} error={errors.variants}
@@ -354,31 +308,6 @@ export function LivePage({
         </CollapsibleCard>
       </PageBody>
 
-      <Modal
-        open={!!result}
-        size="md"
-        title={result?.updated ? 'Channel updated' : 'Channel on air'}
-        status={<LiveChip label="Live" live />}
-        onClose={finish}
-        footer={
-          <>
-            <button type="button" className="btn-accent" onClick={stopFromDialog}>
-              <IconStop size={14} />
-              Stop channel
-            </button>
-            <button type="button" className="btn-primary" onClick={finish}>
-              View in Jobs
-            </button>
-          </>
-        }
-      >
-        <StartedDetails idLabel="Channel ID" id={result?.id} playbackUrl={result?.playback_url} />
-        <p className="mt-4 text-small text-ink-muted">
-          {result?.updated
-            ? 'The same job was updated and restarted with the new settings.'
-            : 'Segments are produced continuously. Monitor the channel and its logs on the Jobs page.'}
-        </p>
-      </Modal>
     </>
   )
 }

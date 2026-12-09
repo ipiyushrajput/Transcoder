@@ -212,7 +212,7 @@ export const VIDEO_FORMATS = [
   o('yuvj420p10le', '10-bit 4:2:0 · full range'),
 ]
 export const DEINTERLACE_MODES = [
-  o('auto', 'Auto — only when the source is interlaced'),
+  o('auto', 'Auto'),
   o('always', 'Always'),
   o('never', 'Never'),
 ]

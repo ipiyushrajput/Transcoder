@@ -43,6 +43,10 @@ def create_app(settings=None, init_database: bool = True) -> Flask:
     app.register_blueprint(common_bp)
     app.register_blueprint(health_bp)
 
+    # The Self Serve login for every /api call (off for TRANSCODER_ENV=local). See auth.py.
+    import auth
+    auth.install(app)
+
     if init_database:
         # Clear what a previous process left behind (work dirs, RUNNING rows) before the
         # first request. See lifecycle.py.

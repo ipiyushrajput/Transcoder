@@ -49,7 +49,7 @@ export function variantProblem(v: Variant): string {
   }
   const av1 = v.video_codec.startsWith('libsvtav1') || v.video_codec.includes('av1')
   if (v.rate_control === 'crf' && !av1) {
-    if (v.crf === null || v.crf === undefined || !(v.crf >= 0 && v.crf <= 51)) return 'CRF must be 0–51.'
+    if (v.crf === null || v.crf === undefined || !(v.crf >= 0 && v.crf <= 51)) return 'CRF must be 0 to 51.'
     if (!(v.maxrate || v.video_bitrate)) return 'Capped CRF needs a max rate.'
   } else if (!v.video_bitrate || v.video_bitrate < 100) {
     return 'Video bitrate is required (at least 100 bps).'

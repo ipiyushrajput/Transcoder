@@ -183,6 +183,17 @@ class Settings:
     alert_webhook_url: str       # receives a JSON POST for every FAILED VOD job
     retained_dir: Path           # packages kept after a failed upload, for "Retry upload"
 
+    # Self Serve login (auth.py). Every environment but local requires one.
+    login_required: bool
+    selfserve_base_url: str      # the portal; default: this environment's public origin
+    selfserve_verify_path: str
+    selfserve_cookie_name: str
+    selfserve_token_header: str
+    selfserve_menu: str
+    selfserve_timeout_s: float
+    selfserve_auth_refused_cache_s: int
+    selfserve_auth_fallback_s: int
+
     @property
     def environment(self) -> Environment:
         return ENVIRONMENTS[self.env]
@@ -190,6 +201,15 @@ class Settings:
     @property
     def is_local(self) -> bool:
         return self.env == "local"
+
+    @property
+    def selfserve_origin(self) -> str:
+        return (self.selfserve_base_url or self.public_origin).rstrip("/")
+
+    @property
+    def login_url(self) -> str:
+        """Where a visitor without a valid Self Serve login is sent: the portal's home page."""
+        return f"{self.selfserve_origin}/"
 
     def database_url(self) -> str:
         from urllib.parse import quote_plus
@@ -325,6 +345,15 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         s3_upload_threads=max(1, min(64, _int("S3_UPLOAD_THREADS", 16))),
         alert_webhook_url=_str("ALERT_WEBHOOK_URL"),
         retained_dir=_path("TRANSCODER_RETAINED_DIR", data_dir / "retained"),
+        login_required=_bool("AUTH_REQUIRED", not local),
+        selfserve_base_url=_str("SELFSERVE_BASE_URL").rstrip("/"),
+        selfserve_verify_path=_str("SELFSERVE_VERIFY_PATH", "/selfserve/v1/auth/isAuthenticated"),
+        selfserve_cookie_name=_str("SELFSERVE_COOKIE_NAME", "cnamet"),
+        selfserve_token_header=_str("SELFSERVE_TOKEN_HEADER", "X-Access-Token"),
+        selfserve_menu=_str("SELFSERVE_MENU", "Login"),
+        selfserve_timeout_s=_float("SELFSERVE_TIMEOUT_S", 10.0),
+        selfserve_auth_refused_cache_s=_int("SELFSERVE_AUTH_REFUSED_CACHE_S", 60),
+        selfserve_auth_fallback_s=_int("SELFSERVE_AUTH_FALLBACK_S", 14400),
     )
 
 
@@ -364,6 +393,8 @@ def _cli(argv=None) -> int:
         print(f"              note: {s.db_note}")
     print(f"directories : data={s.data_dir} work={s.work_dir} logs={s.log_dir} "
           f"output={s.output_root or '(any path)'}")
+    print("login       : " + (f"Self Serve ({s.selfserve_origin}{s.selfserve_verify_path})"
+                               if s.login_required else "off (local)"))
     print(f"s3          : bucket={s.s3_bucket or '(none)'} prefix={s.s3_prefix or '(none)'} "
           f"cloudfront={s.cloudfront_domain or '(none)'}")
     problems = config_problems(s)

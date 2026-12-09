@@ -7,11 +7,54 @@
 # The backend serves /api with no prefix; each proxy_pass names the backend path, so nginx
 # strips ${TRANSCODER_BASE_PATH} on the way through.
 #
-# Login: none yet (access is limited at the ALB/WAF). When the Transcoder's own login is
-# added, it plugs in here the way StreamLens's SMS check does: an internal
-# `location = ${TRANSCODER_BASE_PATH}/_auth` proxied to the backend's verify endpoint, and
-# `auth_request ${TRANSCODER_BASE_PATH}/_auth;` in the page, /health and /api/ locations
-# below — /healthz stays open for the load balancer.
+# Login: every location but ${TRANSCODER_BASE_PATH}/healthz asks the backend first
+# (`auth_request`), and the backend asks the Self Serve portal whether the visitor's `cnamet`
+# login is valid (backend/auth.py; with TRANSCODER_ENV=local it lets everyone in). The
+# subrequest answers:
+#   200  signed in: served, and the user is passed on as X-Transcoder-User;
+#   401  no valid login: a page is redirected to the Self Serve home page the backend names in
+#        X-Login-URL; an API call gets 401 JSON naming it;
+#   403  the portal could not be asked (auth_request accepts only 2xx, 401 and 403): 503,
+#        never let through, never a redirect loop. A backend that does not answer reaches
+#        nginx as 500 and is answered the same way.
+
+# The login check. Only the visitor's cookies go; the request body never does.
+location = ${TRANSCODER_BASE_PATH}/_auth {
+    internal;
+    proxy_pass http://${TRANSCODER_BACKEND}/api/auth/verify;
+    proxy_http_version 1.1;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Cookie $http_cookie;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Original-URI $request_uri;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 15s;
+}
+
+# A page request without a valid login goes to the Self Serve sign-in page.
+location @transcoder_login {
+    add_header Cache-Control "no-store" always;
+    return 302 $tc_login;
+}
+
+# An API call is told where to sign in; a redirect means nothing to fetch().
+location @transcoder_refused {
+    default_type application/json;
+    add_header X-Login-URL $tc_login always;
+    add_header Cache-Control "no-store" always;
+    return 401 '{"detail":"Sign in to Self Serve to use the Transcoder.","login_url":"$tc_login"}';
+}
+
+# The portal, or the backend, could not answer: nobody is let in and nobody is sent in a circle.
+location @transcoder_unverifiable {
+    default_type application/json;
+    add_header Retry-After 30 always;
+    add_header Cache-Control "no-store" always;
+    return 503 '{"detail":"The Self Serve login cannot be checked right now. Try again shortly."}';
+}
 
 # Without the slash -> with it. Redirects carry a path only: behind an ALB that terminates
 # HTTPS, the scheme and port nginx sees are not the ones the browser used.
@@ -29,6 +72,10 @@ location = ${TRANSCODER_BASE_PATH}/healthz {
 
 # The backend's health (database, FFmpeg, AV1 encoders, disk) as JSON.
 location = ${TRANSCODER_BASE_PATH}/health {
+    auth_request ${TRANSCODER_BASE_PATH}/_auth;
+    auth_request_set $tc_login $upstream_http_x_login_url;
+    error_page 401 = @transcoder_refused;
+    error_page 403 500 = @transcoder_unverifiable;
     proxy_pass http://${TRANSCODER_BACKEND}/api/health;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
@@ -50,7 +97,13 @@ location = ${TRANSCODER_BASE_PATH}/api/metrics {
 }
 
 location ${TRANSCODER_BASE_PATH}/api/ {
+    auth_request ${TRANSCODER_BASE_PATH}/_auth;
+    auth_request_set $tc_login $upstream_http_x_login_url;
+    auth_request_set $tc_user $upstream_http_x_transcoder_user;
+    error_page 401 = @transcoder_refused;
+    error_page 403 500 = @transcoder_unverifiable;
     proxy_pass http://${TRANSCODER_BACKEND}/api/;
+    proxy_set_header X-Transcoder-User $tc_user;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
@@ -66,9 +119,13 @@ location ${TRANSCODER_BASE_PATH}/api/ {
     proxy_send_timeout 120s;
 }
 
-# The page. React Router owns everything else under the prefix (/vod, /live, /jobs), so an
-# unknown path is the app, not a 404.
+# The pages (/jobs, /vod, /live): each is a full page load of the app, so every visit is
+# checked here. An unknown path is the app, not a 404. Nested locations inherit the check.
 location ${TRANSCODER_BASE_PATH}/ {
+    auth_request ${TRANSCODER_BASE_PATH}/_auth;
+    auth_request_set $tc_login $upstream_http_x_login_url;
+    error_page 401 = @transcoder_login;
+    error_page 403 500 = @transcoder_unverifiable;
     absolute_redirect off;
     root ${TRANSCODER_WEBROOT};
     index index.html;

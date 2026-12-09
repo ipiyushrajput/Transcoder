@@ -20,27 +20,89 @@ MCC_NS = {
 FLOAT_TOLERANCE = 0.05
 
 
-def parse_esam_scc_xml(xml_string: str) -> list:
-    """Parse ESAM Signal Conditioning Configuration XML. Returns sorted events."""
-    if not xml_string or not xml_string.strip():
-        return []
+def normalize_xml_input(text) -> str:
+    """The XML as pasted, made parseable.
+
+    XML copied out of JSON, a Python repr or a log arrives escaped: a literal backslash-n
+    for each newline and backslash-quote for each quote (often wrapped in quotes as well).
+    The XML parser stops at the first such quote, so every signal was lost. This undoes that
+    escaping; well-formed XML is returned unchanged (apart from surrounding whitespace and a
+    byte-order mark)."""
+    if text is None:
+        return ""
+    s = str(text).strip().lstrip("\ufeff").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'" and "<" in s:
+        s = s[1:-1].strip()
+    if '\\"' in s or "\\n" in s or "\\t" in s:
+        s = (s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+              .replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\"))
+    return s.strip()
+
+
+def _local(tag) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _child(el, name):
+    for c in el:
+        if _local(c.tag) == name:
+            return c
+    return None
+
+
+def _parse(xml_string: str):
+    """(root, error message). Namespaces do not matter: elements are matched by local name."""
+    text = normalize_xml_input(xml_string)
+    if not text:
+        return None, "it is empty"
     try:
-        root = ET.fromstring(xml_string)
+        return ET.fromstring(text.encode("utf-8")), ""
     except ET.ParseError as e:
-        logging.error(f"Failed to parse ESAM SCC XML: {e}")
+        return None, f"it is not well-formed XML ({e})"
+
+
+def scc_problem(xml_string: str) -> str:
+    """Why an SCC XML yields no ad signal, or '' when it is usable."""
+    root, err = _parse(xml_string)
+    if root is None:
+        return f"The SCC XML cannot be read: {err}."
+    if not parse_esam_scc_xml(xml_string):
+        return ("The SCC XML has no ResponseSignal with an NPTPoint nptPoint=... value, so there "
+                "is no ad signal to place.")
+    return ""
+
+
+def mcc_problem(xml_string: str) -> str:
+    """Why an MCC XML cannot be used, or '' (an empty MCC is fine)."""
+    if not normalize_xml_input(xml_string):
+        return ""
+    root, err = _parse(xml_string)
+    return f"The MCC XML cannot be read: {err}." if root is None else ""
+
+
+def parse_esam_scc_xml(xml_string: str) -> list:
+    """Parse ESAM Signal Conditioning XML (SignalProcessingNotification). Sorted events."""
+    root, err = _parse(xml_string)
+    if root is None:
+        if err != "it is empty":
+            logging.error(f"Failed to parse ESAM SCC XML: {err}")
         return []
 
     events = []
-    for rs in root.findall(".//esam:ResponseSignal", ESAM_NS):
-        point = rs.find("sig:NPTPoint", ESAM_NS)
-        seginfo = rs.find("sig:SCTE35PointDescriptor/sig:SegmentationDescriptorInfo", ESAM_NS)
+    for rs in root.iter():
+        if _local(rs.tag) != "ResponseSignal":
+            continue
+        point = _child(rs, "NPTPoint")
         if point is None:
             continue
         try:
             npt = float(point.get("nptPoint"))
         except (ValueError, TypeError):
             continue
-
+        seginfo = None
+        desc = _child(rs, "SCTE35PointDescriptor")
+        if desc is not None:
+            seginfo = _child(desc, "SegmentationDescriptorInfo")
         ev = {
             "npt": npt,
             "duration": None,
@@ -65,39 +127,38 @@ def parse_esam_scc_xml(xml_string: str) -> list:
 
 
 def parse_mcc_xml_asset_tags(xml_string: str) -> dict:
-    """Parse MCC XML -> {acquisitionSignalID: '#EXT-X-ASSET:...'}."""
-    if not xml_string or not xml_string.strip():
+    """Parse MCC XML (ManifestConfirmConditionNotification) -> {acquisitionSignalID:
+    '#EXT-X-ASSET:...'}."""
+    root, err = _parse(xml_string)
+    if root is None:
+        if err != "it is empty":
+            logging.error(f"Failed to parse MCC XML: {err}")
         return {}
 
     asset_tags_map = {}
-    try:
-        root = ET.fromstring(xml_string)
-        for manifest_response in root.findall(".//ns2:ManifestResponse", MCC_NS):
-            acq_id = manifest_response.get("acquisitionSignalID")
-            if not acq_id:
+    for manifest_response in root.iter():
+        if _local(manifest_response.tag) != "ManifestResponse":
+            continue
+        acq_id = manifest_response.get("acquisitionSignalID")
+        if not acq_id:
+            continue
+        asset_tag = None
+        for tag_el in manifest_response.iter():
+            if _local(tag_el.tag) != "Tag":
                 continue
-            asset_tag = None
-            for tag_el in manifest_response.findall(".//ns2:Tag", MCC_NS):
-                value = tag_el.get("value")
-                if value:
-                    decoded = html.unescape(value)
-                    m = re.search(r"(#EXT-X-ASSET:[^\n<]*)", decoded)
-                    if m:
-                        asset_tag = m.group(1).strip()
-                        # Strip a trailing XML-comment terminator if present.
-                        if asset_tag.endswith("-->"):
-                            asset_tag = asset_tag[:-3].strip()
-                        break
-            if asset_tag:
-                asset_tags_map[acq_id] = asset_tag
-            else:
-                logging.warning(f"No #EXT-X-ASSET tag for acquisitionSignalID '{acq_id}'")
-    except ET.ParseError as e:
-        logging.error(f"Failed to parse MCC XML: {e}")
-        return {}
-    except Exception as e:
-        logging.error(f"Unexpected error parsing MCC XML: {e}")
-        return {}
+            value = tag_el.get("value")
+            if value:
+                decoded = html.unescape(value)
+                m = re.search(r"(#EXT-X-ASSET:[^\n<]*)", decoded)
+                if m:
+                    asset_tag = m.group(1).strip()
+                    if asset_tag.endswith("-->"):
+                        asset_tag = asset_tag[:-3].strip()
+                    break
+        if asset_tag:
+            asset_tags_map[acq_id] = asset_tag
+        else:
+            logging.warning(f"No #EXT-X-ASSET tag for acquisitionSignalID '{acq_id}'")
 
     logging.info(f"Parsed {len(asset_tags_map)} asset tag(s) from MCC XML")
     return asset_tags_map

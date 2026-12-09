@@ -1,9 +1,10 @@
 /**
  * Jobs: every VOD job and live channel, newest first.
  *
- * Data comes through React Query: it is fetched whenever this page is navigated to (and on
- * window focus), then refreshed hourly — the rhythm operators asked for — or on demand with
- * Refresh. Logs of a running job refresh every 10 s while their dialog is open.
+ * Loaded fresh on every visit (it is its own page), then refreshed hourly or with Refresh.
+ * Logs of a running job refresh every 10 s while their dialog is open. Clone and Edit open
+ * the VOD or Live page with the job id in the URL; a job just started arrives as ?new=<id>
+ * and its row is highlighted.
  */
 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -37,24 +38,15 @@ import {
   IconUpload,
 } from '../components/ui/icons'
 import { formatBitrate, formatDateTime, parseServerTime, secsToHMS, shortId } from '../lib/format'
-import { buildCopyConfig, buildLivePrefill, buildVodPrefill } from '../lib/prefill'
+import { goTo, readParam } from '../lib/nav'
+import { buildCopyConfig } from '../lib/prefill'
 import { STATUS_CHIP, STATUSES, stageLabel, statusLabel } from '../lib/status'
 import { describeFps, describeGop, describeResolution } from '../lib/variant'
 
 const PER_PAGE = 15
 const HOUR = 3_600_000
 
-export type OpenInForm =
-  | { type: 'VOD'; data: ReturnType<typeof buildVodPrefill> }
-  | { type: 'LIVE'; data: ReturnType<typeof buildLivePrefill> }
-
-export function JobsPage({
-  active,
-  onOpenInForm,
-}: {
-  active: boolean
-  onOpenInForm: (target: OpenInForm) => void
-}) {
+export function JobsPage() {
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
   const [type, setType] = useState<'' | JobType>('')
@@ -82,13 +74,14 @@ export function JobsPage({
     refetchInterval: HOUR,
   })
 
-  // Navigating to Jobs always shows the current state, never what was cached earlier.
+  // A job just started from VOD or Live: highlight its row for a moment.
+  const [fresh, setFresh] = useState<string | null>(() => readParam(window.location.search, 'new'))
   useEffect(() => {
-    if (active) {
-      void queryClient.invalidateQueries({ queryKey: ['jobs'] })
-      void queryClient.invalidateQueries({ queryKey: ['health'] })
-    }
-  }, [active, queryClient])
+    if (!fresh) return
+    window.history.replaceState(null, '', window.location.pathname)
+    const t = window.setTimeout(() => setFresh(null), 6000)
+    return () => window.clearTimeout(t)
+  }, [fresh])
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ['jobs'] })
@@ -119,18 +112,8 @@ export function JobsPage({
     if (!window.confirm(`Delete “${job.name}”? This cannot be undone.`)) return
     void run(job, 'Deleting', () => api.deleteJob(job.job_id))
   }
-  const clone = (job: Job) =>
-    void run(job, 'Cloning', async () => {
-      const full = await api.getJob(job.job_id)
-      onOpenInForm(job.type === 'VOD'
-        ? { type: 'VOD', data: buildVodPrefill(full) }
-        : { type: 'LIVE', data: buildLivePrefill(full, 'clone') })
-    })
-  const edit = (job: Job) =>
-    void run(job, 'Opening', async () => {
-      const full = await api.getJob(job.job_id)
-      onOpenInForm({ type: 'LIVE', data: buildLivePrefill(full, 'edit') })
-    })
+  const clone = (job: Job) => goTo(job.type === 'VOD' ? 'vod' : 'live', { clone: job.job_id })
+  const edit = (job: Job) => goTo('live', { edit: job.job_id })
 
   const total = jobs.data?.total ?? 0
   const pages = Math.max(1, Math.ceil(total / PER_PAGE))
@@ -138,7 +121,7 @@ export function JobsPage({
 
   const pagination = total > PER_PAGE && (
     <Pagination
-      label={`${(page - 1) * PER_PAGE + 1}–${Math.min(page * PER_PAGE, total)} of ${total}`}
+      label={`${(page - 1) * PER_PAGE + 1} to ${Math.min(page * PER_PAGE, total)} of ${total}`}
       hasPrevious={page > 1}
       hasNext={page < pages}
       busy={jobs.isFetching}
@@ -151,7 +134,6 @@ export function JobsPage({
     <>
       <PageHeader
         title="Jobs"
-        subtitle="Every VOD job and live channel, newest first"
         actions={
           <button type="button" className="btn-ghost" onClick={refresh} disabled={jobs.isFetching}>
             {jobs.isFetching ? <Spinner size={14} label="Refreshing" /> : <IconRefresh size={15} />}
@@ -161,14 +143,14 @@ export function JobsPage({
       />
       <PageBody>
         <MetricRow>
-          <MetricTile label="VOD encoding" tone="blue" value={running?.vod_running ?? '—'}
+          <MetricTile label="VOD encoding" tone="blue" value={running?.vod_running ?? ''}
             note={health.data
               ? `of ${health.data.limits.max_vod_jobs} allowed${running?.vod_queued ? ` · ${running.vod_queued} queued` : ''}`
               : undefined} />
-          <MetricTile label="Live on air" tone="clean" value={running?.live_running ?? '—'}
+          <MetricTile label="Live on air" tone="clean" value={running?.live_running ?? ''}
             note={health.data ? `of ${health.data.limits.max_live_channels} allowed` : undefined} />
-          <MetricTile label="Completed" value={completed.data?.total ?? '—'} />
-          <MetricTile label="Failed" tone={(failed.data?.total ?? 0) > 0 ? 'pink' : 'default'} value={failed.data?.total ?? '—'} />
+          <MetricTile label="Completed" value={completed.data?.total ?? ''} />
+          <MetricTile label="Failed" tone={(failed.data?.total ?? 0) > 0 ? 'pink' : 'default'} value={failed.data?.total ?? ''} />
         </MetricRow>
 
         <Card>
@@ -203,7 +185,7 @@ export function JobsPage({
             ) : (jobs.data?.jobs.length ?? 0) === 0 ? (
               <EmptyState
                 title="No jobs"
-                detail={type || status ? 'Nothing matches these filters.' : 'Start a VOD job or a live channel and it appears here.'}
+                detail={type || status ? 'Nothing matches these filters.' : undefined}
               />
             ) : (
               <table className="table table-hover table-compact">
@@ -220,7 +202,7 @@ export function JobsPage({
                 </thead>
                 <tbody>
                   {jobs.data!.jobs.map((job) => (
-                    <tr key={job.job_id}>
+                    <tr key={job.job_id} className={cx(fresh === job.job_id && 'bg-brand-50')}>
                       <td className="max-w-[240px]">
                         <p className="truncate font-semibold text-ink" title={job.name}>{job.name}</p>
                         <p className="truncate font-mono text-micro text-ink-muted" title={job.input_url}>
@@ -272,7 +254,7 @@ export function JobsPage({
 
 function DateTimeCell({ value }: { value: string | null }) {
   const d = parseServerTime(value)
-  if (!d) return <>—</>
+  if (!d) return null
   return (
     <>
       <span className="block">{d.toLocaleDateString([], { year: 'numeric', month: 'short', day: '2-digit' })}</span>
@@ -299,9 +281,9 @@ export function ProgressCell({ job, now = Date.now() }: { job: Job; now?: number
     const pct = typeof job.progress_pct === 'number' ? job.progress_pct : 0
     return <ProgressBar value={pct / 100} label={`${pct}% · ${stageLabel(job.stage) || 'encoding'}`} />
   }
-  if (job.status === 'PENDING') return <span className="text-small text-ink-muted">Queued — waiting for a worker</span>
+  if (job.status === 'PENDING') return <span className="text-small text-ink-muted">Queued</span>
   const done = parseServerTime(job.completed_at)
-  if (!done) return <span className="text-small text-ink-faint">—</span>
+  if (!done) return null
   return (
     <div>
       {job.status === 'FAILED' && job.error_stage && (
@@ -441,7 +423,7 @@ function JobDetailBody({ job }: { job: JobDetail }) {
         <Row label="Type" value={job.type} />
         {job.type === 'VOD' && <Row label="Stage" value={job.stage ? stageLabel(job.stage) : null} />}
         {job.error_stage && <Row label="Failed while" value={stageLabel(job.error_stage)} />}
-        {job.upload_retryable && <Row label="Upload" value="The package is kept on the server — use Retry upload in the Jobs list." />}
+        {job.upload_retryable && <Row label="Upload" value="Kept on the server. Use Retry upload." />}
         <Row label="Created" value={formatDateTime(job.created_at)} mono />
         <Row label="Started" value={formatDateTime(job.started_at)} mono />
         <Row label="Finished" value={job.completed_at ? formatDateTime(job.completed_at) : null} mono />
@@ -517,7 +499,7 @@ function JobDetailBody({ job }: { job: JobDetail }) {
                     </td>
                     <td className="font-mono text-small">{describeFps(v.framerate)}</td>
                     <td className="font-mono text-small">{describeGop(v.gop_seconds, job.segment_length ?? 6)}</td>
-                    <td className="text-small">{v.profile ? `${v.profile} ${v.level ?? ''}` : '—'}</td>
+                    <td className="text-small">{v.profile ? `${v.profile} ${v.level ?? ''}` : 'Auto'}</td>
                     <td className="text-small">{v.audio_codec} · <span className="font-mono">{Math.round(v.audio_bitrate / 1000)}k</span></td>
                   </tr>
                 ))}
@@ -580,7 +562,7 @@ function LogsModal({ job, jobs, onClose }: { job: Job | null; jobs: Job[]; onClo
     <Modal
       open={!!job}
       size="xl"
-      title={`Logs — ${current?.name ?? ''}`}
+      title={current?.name ?? 'Logs'}
       subtitle={job ? <span className="font-mono">{job.job_id}</span> : undefined}
       status={current ? <span className={STATUS_CHIP[current.status]}>{statusLabel(current.status, current.type)}</span> : undefined}
       actions={

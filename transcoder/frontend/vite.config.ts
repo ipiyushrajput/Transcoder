@@ -35,7 +35,7 @@ export default defineConfig({
     sourcemap: false,
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
-      output: { manualChunks: { react: ['react', 'react-dom', 'react-router-dom'] } },
+      output: { manualChunks: { react: ['react', 'react-dom'] } },
     },
   },
 })

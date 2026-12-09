@@ -20,7 +20,7 @@ export const AV1_LIBRARIES: Av1Library[] = [
   {
     value: 'libsvtav1',
     label: 'SVT-AV1 (libsvtav1)',
-    hint: 'Fastest — best speed/quality balance. Recommended default for VOD and live streaming. Speed preset 0 (slowest/best) → 13 (fastest).',
+    hint: 'Fastest. Recommended for VOD and live.',
     max: 13,
     default: 8,
   },

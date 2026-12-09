@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { NAV, RAIL_STORAGE_KEY, readRailPreference } from './Sidebar'
-import { tabFromPath } from '../../App'
+import { pageUrl, readParam, tabFromPath } from '../../lib/nav'
 
 describe('navigation rail', () => {
-  it('has VOD, Live and Jobs, in that order', () => {
-    expect(NAV.map((n) => n.label)).toEqual(['VOD', 'Live', 'Jobs'])
+  it('has Jobs, VOD and Live, in that order', () => {
+    expect(NAV.map((n) => n.label)).toEqual(['Jobs', 'VOD', 'Live'])
   })
   it('remembers the collapsed choice', () => {
     const store = new Map([[RAIL_STORAGE_KEY, '1']])
@@ -19,5 +19,12 @@ describe('navigation rail', () => {
     expect(tabFromPath('/live')).toBe('live')
     expect(tabFromPath('/jobs')).toBe('jobs')
     expect(tabFromPath('/')).toBeNull()
+  })
+  it('builds real page URLs and reads Clone / Edit / new from them', () => {
+    expect(pageUrl('vod', { clone: 'abc-1' })).toMatch(/\/vod\?clone=abc-1$/)
+    expect(pageUrl('jobs')).toMatch(/\/jobs$/)
+    expect(readParam('?edit=0e13f1be-fa51', 'edit')).toBe('0e13f1be-fa51')
+    expect(readParam('?edit=<script>', 'edit')).toBeNull()
+    expect(readParam('', 'clone')).toBeNull()
   })
 })

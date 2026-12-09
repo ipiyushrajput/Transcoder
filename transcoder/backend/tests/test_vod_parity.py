@@ -454,3 +454,18 @@ def test_api_cancel_a_queued_job(api, monkeypatch):
     job = _wait(client, jid)
     assert job["status"] == "CANCELLED"
     assert not (tmp / "o" / "master.m3u8").exists()
+
+
+@needs_ffmpeg
+def test_api_esam_escaped_xml_is_accepted_and_garbage_is_refused(api):
+    from tests.test_auth_esam import _clean_scc, _escaped
+    client, tmp = api
+    src = _source(tmp)
+    bad = client.post("/api/vod/start", json=_job(src, tmp / "o", esam_enabled=True,
+                                                  esam_scc_xml="<SignalProcessingNotification"))
+    assert bad.status_code == 400 and "cannot be read" in bad.get_json()["error"]
+    ok = client.post("/api/vod/start", json=_job(src, tmp / "o2", esam_enabled=True,
+                                                 esam_scc_xml=_escaped(_clean_scc())))
+    assert ok.status_code in (200, 202), ok.get_json()
+    job = _wait(client, ok.get_json()["job_id"])
+    assert job["esam_scc_xml"].startswith("<?xml") and '\\"' not in job["esam_scc_xml"]

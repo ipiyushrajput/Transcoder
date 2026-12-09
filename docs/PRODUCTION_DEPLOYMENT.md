@@ -174,6 +174,16 @@ Alert on any of these:
 Uploaded objects carry their Content-Type (`application/vnd.apple.mpegurl`, `video/mp2t`,
 `video/iso.segment`, `video/mp4`, `text/vtt`); live playlists have `Cache-Control: max-age=1`.
 
+### Login (Self Serve)
+
+nginx asks the backend (`auth_request` → `GET /api/auth/verify`) before serving any page or API
+call; the backend posts the browser's `cnamet` token to the portal's
+`/selfserve/v1/auth/isAuthenticated` (as the cookie, `X-Access-Token` and `Menu: Login`) and
+trusts a `"Status": "Pass"` answer until the token's own `exp`. No or an invalid cookie: pages
+redirect to the portal home page, API calls get `401` with `login_url`. Portal unreachable: `503`,
+nobody is let in. `TRANSCODER_ENV=local` skips the check; `AUTH_REQUIRED` overrides. Settings:
+`SELFSERVE_*` in `.env.example`. The token is never logged.
+
 ## 6. Verifying an environment
 
 | Check | Expected |
@@ -181,7 +191,9 @@ Uploaded objects carry their Content-Type (`application/vnd.apple.mpegurl`, `vid
 | `curl -s https://<host>/transcoder/healthz` | `ok` |
 | `curl -s https://<host>/transcoder/health` | `"status": "ok"`, `"env": "<env>"`, `"degraded": []`, AV1 available lists the libraries |
 | `curl -sI https://<host>/transcoder` | `301` → `/transcoder/` |
-| `https://<host>/transcoder/` in a browser | Redirects to `/transcoder/jobs`: the light Signal Clarity UI with the rail; the rail pill reads "<env> · healthy" |
+| `https://<host>/transcoder/` in a private window (no portal login) | `302` to `https://<host>/` (the Self Serve sign-in) |
+| `curl -s https://<host>/transcoder/api/jobs` (no cookie) | `401` JSON with `login_url` |
+| `https://<host>/transcoder/` after signing in to Self Serve | Opens Jobs; the rail shows a green dot (red with the problem when degraded) |
 | `curl -s https://<host>/transcoder/api/metrics` | `403` (refused through the ALB) |
 | Start a short VOD job, S3 destination | Completes; playlist and segments under `s3://<bucket>/<S3_PREFIX>/<path>/`; the playback URL plays through CloudFront |
 | Start a live channel from an HLS VOD playlist with Loop input on | "In progress" with uptime and a Loop chip; keeps producing segments past the source's end |

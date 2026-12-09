@@ -296,6 +296,14 @@ def start_job():
     err = validate_job_options(data) or _validate_clips(data.get("clips") or [])
     if err:
         return jsonify({"error": err}), 400
+    if data.get("esam_enabled"):
+        from esam_processor import mcc_problem, normalize_xml_input, scc_problem
+        err = scc_problem(data.get("esam_scc_xml") or "") or mcc_problem(data.get("esam_mcc_xml") or "")
+        if err:
+            return jsonify({"error": err}), 400
+        # Stored and used as clean XML (an escaped paste is unescaped once, here).
+        data["esam_scc_xml"] = normalize_xml_input(data.get("esam_scc_xml"))
+        data["esam_mcc_xml"] = normalize_xml_input(data.get("esam_mcc_xml"))
     try:
         seg = float(data.get("segment_length", 6))
         if not 0.5 <= seg <= 60:

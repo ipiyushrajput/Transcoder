@@ -37,7 +37,7 @@ function FieldShell({
       {error ? (
         <p className="mt-1 text-micro text-pink-600">{error}</p>
       ) : (
-        hint && <p className="mt-1 text-micro text-ink-muted">{hint}</p>
+        hint && <p className="mt-1 text-[11px] leading-4 text-ink-faint">{hint}</p>
       )}
     </div>
   )
@@ -212,8 +212,8 @@ export function CheckboxField({
         onChange={(e) => onChange(e.target.checked)}
       />
       <span>
-        <span className="block text-body font-semibold text-ink">{label}</span>
-        {description && <span className="block text-small text-ink-muted">{description}</span>}
+        <span className="block text-small font-semibold text-ink">{label}</span>
+        {description && <span className="mt-0.5 block text-[11px] leading-4 text-ink-faint">{description}</span>}
       </span>
     </label>
   )

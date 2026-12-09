@@ -40,16 +40,13 @@ export function EncodingOptions({
   const setX = <K extends keyof VodExtras>(k: K, v: VodExtras[K]) => extras && onExtrasChange?.({ ...extras, [k]: v })
 
   return (
-    <SubSection title="Picture & sound (all renditions)">
+    <SubSection title="Picture & sound">
       <FieldGrid cols={3}>
         <SelectInput label="Deinterlace" value={value.deinterlace} options={DEINTERLACE_MODES}
-          hint="Auto reads the source's field order and deinterlaces only interlaced input."
           onChange={(v) => set('deinterlace', v as EncodeOptions['deinterlace'])} />
         <SelectInput label="Aspect handling" value={value.aspect_mode} options={ASPECT_MODES}
-          hint="How the source fits each rendition's box."
           onChange={(v) => set('aspect_mode', v as EncodeOptions['aspect_mode'])} />
         <SelectInput label="Output aspect" value={aspectSelect} options={OUTPUT_ASPECTS}
-          hint="Other than per-rendition, each width is recomputed from its height."
           onChange={(v) => {
             if (v === 'custom') {
               setCustomAspect(true)
@@ -64,7 +61,6 @@ export function EncodingOptions({
             onChange={(v) => set('output_aspect', v)} />
         )}
         <SelectInput label="Colour tags" value={value.color} options={COLORS}
-          hint="Signals primaries, transfer and matrix; pixels are not converted."
           onChange={(v) => set('color', v)} />
         <SelectInput label="Audio sample rate" value={value.audio_sample_rate}
           options={AUDIO_SAMPLE_RATES.map((o) => (o.value === 'source' && srcAudio ? { ...o, label: `Follow source (${srcAudio})` } : o))}
@@ -79,8 +75,7 @@ export function EncodingOptions({
           <CheckboxField
             checked={extras.loudnorm_enabled}
             onChange={(v) => setX('loudnorm_enabled', v)}
-            label="Normalise loudness (EBU R128, two-pass)"
-            description="Measures the programme first, then applies a linear gain to reach the target."
+            label="Loudness normalisation (EBU R128)"
           />
           {extras.loudnorm_enabled && (
             <FieldGrid cols={3}>
@@ -96,7 +91,7 @@ export function EncodingOptions({
             checked={extras.thumbnails_enabled}
             onChange={(v) => setX('thumbnails_enabled', v)}
             label="Thumbnails"
-            description="A 320-px-wide JPEG every 10 seconds, in thumbnails/ next to the playlists."
+            description="One every 10 s"
           />
         </div>
       )}

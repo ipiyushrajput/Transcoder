@@ -1,23 +1,20 @@
 /**
- * The navigation rail — StreamLens's rail (rebuffer-analyzer/frontend/src/components/layout/
- * Sidebar.tsx) with the Transcoder's three sections.
- *
- * A stable dark anchor: it never scrolls, never changes width on its own, and always shows
- * where the operator is. Collapsing keeps the icons and the health state, so orientation
- * survives even at 72 px. The choice is remembered per browser, and below 1024 px the rail
- * always shows icons only.
+ * The navigation rail, as in StreamLens. Each entry is a real link: choosing a section loads
+ * that page afresh. The collapse choice is remembered per browser; below 1024 px the rail
+ * shows icons only. The dot at the bottom is the service health.
  */
 
 import { useEffect, useState } from 'react'
+import { pageUrl, type TabId } from '../../lib/nav'
 import { cx } from '../ui'
 import { BrandMark, IconCollapse, IconExpand, IconJobs, IconLive, IconVod } from '../ui/icons'
 
-export type TabId = 'vod' | 'live' | 'jobs'
+export type { TabId }
 
 export const NAV: { id: TabId; label: string; Icon: (p: { size?: number }) => JSX.Element }[] = [
+  { id: 'jobs', label: 'Jobs', Icon: IconJobs },
   { id: 'vod', label: 'VOD', Icon: IconVod },
   { id: 'live', label: 'Live', Icon: IconLive },
-  { id: 'jobs', label: 'Jobs', Icon: IconJobs },
 ]
 
 export const RAIL_STORAGE_KEY = 'transcoder.rail.collapsed'
@@ -57,13 +54,11 @@ export function useRailCollapsed(): [boolean, (value: boolean) => void] {
 
 export function Sidebar({
   active,
-  onSelect,
   collapsed,
   onToggle,
   health,
 }: {
   active: TabId
-  onSelect: (id: TabId) => void
   collapsed: boolean
   onToggle: () => void
   health: { ok: boolean; label: string; detail: string }
@@ -95,9 +90,8 @@ export function Sidebar({
           const isActive = id === active
           return (
             <li key={id}>
-              <button
-                type="button"
-                onClick={() => onSelect(id)}
+              <a
+                href={pageUrl(id)}
                 aria-current={isActive ? 'page' : undefined}
                 title={collapsed ? label : undefined}
                 className={cx(
@@ -113,50 +107,38 @@ export function Sidebar({
                 )}
                 <Icon size={18} />
                 {!collapsed && <span className="truncate">{label}</span>}
-              </button>
+              </a>
             </li>
           )
         })}
       </ul>
 
-      <div className="px-2 pb-2">
+      <div className={cx('flex items-center gap-2 border-t border-rail-border py-3', collapsed ? 'flex-col px-2' : 'px-4')}>
+        <span
+          role="status"
+          title={health.ok ? 'All systems normal' : health.detail || health.label}
+          aria-label={health.ok ? 'Healthy' : health.label}
+          className="flex min-w-0 flex-1 items-center gap-2"
+        >
+          <span
+            className={cx(
+              'inline-block h-2.5 w-2.5 shrink-0 rounded-full',
+              health.ok ? 'bg-clean-500' : 'bg-pink-500',
+            )}
+          />
+          {!collapsed && !health.ok && (
+            <span className="truncate text-[11px] font-semibold text-pink-300">{health.label}</span>
+          )}
+        </span>
         <button
           type="button"
           onClick={onToggle}
           aria-label={collapsed ? 'Expand the navigation rail' : 'Collapse the navigation rail'}
           title={collapsed ? 'Expand' : 'Collapse'}
-          className={cx(
-            'flex w-full items-center gap-3 rounded-tile py-2 text-small font-semibold text-rail-muted transition-colors duration-150 hover:bg-rail-hover hover:text-rail-text',
-            collapsed ? 'justify-center px-0' : 'px-3',
-          )}
+          className="rounded-tile p-1.5 text-rail-muted transition-colors duration-150 hover:bg-rail-hover hover:text-rail-text"
         >
           {collapsed ? <IconExpand size={18} /> : <IconCollapse size={18} />}
-          {!collapsed && <span>Collapse</span>}
         </button>
-      </div>
-
-      <div className="border-t border-rail-border px-4 py-4">
-        <span
-          className={cx(
-            'inline-flex items-center gap-1.5 rounded-pill px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.08em]',
-            health.ok ? 'bg-clean-50 text-clean-600' : 'bg-pink-50 text-pink-600',
-            collapsed && 'px-1.5',
-          )}
-          title={health.detail || health.label}
-        >
-          <span
-            className={cx(
-              'inline-block h-1.5 w-1.5 rounded-full',
-              health.ok ? 'bg-clean-500' : 'bg-pink-500',
-            )}
-          />
-          {!collapsed && health.label}
-        </span>
-        {!collapsed && health.detail && (
-          <p className="mt-2 line-clamp-3 text-[11px] leading-snug text-rail-muted" title={health.detail}>
-            {health.detail}
-          </p>
-        )}
       </div>
     </nav>
   )

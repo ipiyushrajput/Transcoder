@@ -9,7 +9,7 @@ export function secsToHMS(totalSecs: number): string {
 }
 
 export function formatBitrate(bps: number | null | undefined): string {
-  if (!bps || !Number.isFinite(bps)) return '—'
+  if (!bps || !Number.isFinite(bps)) return ''
   if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`
   return `${Math.round(bps / 1000)} kbps`
 }
@@ -27,7 +27,7 @@ export function parseServerTime(value: string | null | undefined): Date | null {
 
 export function formatDateTime(value: string | null | undefined): string {
   const d = parseServerTime(value)
-  if (!d) return '—'
+  if (!d) return ''
   return d.toLocaleString([], {
     year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit',
   })

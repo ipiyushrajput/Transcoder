@@ -22,6 +22,16 @@ import type {
 const BASE_PATH = import.meta.env.BASE_URL.replace(/\/+$/, '')
 export const API_BASE: string = (import.meta.env.VITE_API_BASE as string | undefined) || `${BASE_PATH}/api`
 
+/**
+ * The Self Serve login has lapsed or was never there: the server answered 401 and named the
+ * portal's sign-in page. Returns where to go, or null when this is not such an answer.
+ */
+export function loginRedirect(status: number, body: unknown): string | null {
+  if (status !== 401 || typeof body !== 'object' || body === null) return null
+  const url = (body as { login_url?: unknown }).login_url
+  return typeof url === 'string' && /^https?:\/\//.test(url) ? url : null
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -70,6 +80,11 @@ async function request<T>(path: string, init?: RequestInit & { query?: Record<st
     }
   }
   if (!response.ok) {
+    const login = loginRedirect(response.status, body)
+    if (login) {
+      window.location.href = login
+      throw new ApiError('Your Self Serve session has ended. Redirecting to sign in…', 401)
+    }
     const serverMessage =
       body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : ''
     throw new ApiError(serverMessage || `Request failed (HTTP ${response.status})`, response.status)
