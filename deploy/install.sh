@@ -116,6 +116,8 @@ id -u transcoder >/dev/null 2>&1 || useradd --system --home "$PREFIX" --shell /u
 
 log "Installing the backend to $PREFIX/backend"
 mkdir -p "$PREFIX/backend" "$DATA_DIR/work" "$DATA_DIR/output" "$DATA_DIR/logs"
+# Logs may contain input URLs: the data tree is private to the service account.
+chmod 750 "$DATA_DIR"
 # .env is the host's own and is never replaced by the checkout's.
 rsync -a --delete --exclude '.venv' --exclude '__pycache__' --exclude 'var' --exclude 'logs' \
   --exclude '.env' --exclude '.pytest_cache' --exclude '.ruff_cache' --exclude 'tests' \

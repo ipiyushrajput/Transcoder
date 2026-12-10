@@ -32,10 +32,13 @@ export function readParam(search: string, name: 'clone' | 'edit' | 'new'): strin
   return v && /^[\w-]{1,64}$/.test(v) ? v : null
 }
 
+/** Set once a form has been saved and the page is navigating away on purpose. */
+let leaving = false
+
 /** Ask before leaving a page whose form holds unsaved input (the browser's own prompt). */
 export function guardUnsaved(dirty: boolean): () => void {
   const onBeforeUnload = (e: BeforeUnloadEvent) => {
-    if (!dirty) return
+    if (!dirty || leaving) return
     e.preventDefault()
     e.returnValue = ''
   }
@@ -45,6 +48,8 @@ export function guardUnsaved(dirty: boolean): () => void {
 
 /** Leave a form page for Jobs without the unsaved-input prompt (the job was just saved). */
 export function leaveForJobs(newJobId?: string): void {
-  window.onbeforeunload = null
+  // The listener added by guardUnsaved still holds the old "dirty" value: this flag tells it
+  // the input was saved, so no "Leave site?" prompt appears after a job was created.
+  leaving = true
   goTo('jobs', { new: newJobId })
 }

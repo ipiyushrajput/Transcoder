@@ -63,7 +63,13 @@ class Verdict:
         return self.status == ALLOWED
 
 
-_cache: Dict[str, Tuple[Verdict, float]] = {}
+_cache: Dict[str, Tuple[Verdict, float]] = {}       # allowed verdicts
+_refused: Dict[str, Tuple[Verdict, float]] = {}     # refusals, bounded on their own
+# At most this many portal calls at once from this server; beyond that a request waits up to
+# PORTAL_WAIT_S and is then answered "cannot verify" (503), never let in.
+PORTAL_CONCURRENCY = 8
+PORTAL_WAIT_S = 10.0
+_portal_slots = threading.BoundedSemaphore(PORTAL_CONCURRENCY)
 _cache_lock = threading.Lock()
 _key_locks: Dict[str, threading.Lock] = {}
 _logged: Dict[str, float] = {}
@@ -72,6 +78,7 @@ _logged: Dict[str, float] = {}
 def clear_cache() -> None:
     with _cache_lock:
         _cache.clear()
+        _refused.clear()
         _key_locks.clear()
 
 
@@ -93,7 +100,8 @@ def token_expiry(token: str) -> Optional[float]:
     exp = claims.get("exp") if isinstance(claims, dict) else None
     if isinstance(exp, bool) or not isinstance(exp, (int, float)):
         return None
-    return float(exp)
+    import math
+    return float(exp) if math.isfinite(float(exp)) else None
 
 
 def _cookies(cookie_header: Optional[str]) -> List[Tuple[str, str]]:
@@ -143,13 +151,16 @@ def _remember(key: str, verdict: Verdict, token: str) -> None:
         return                       # the portal could not answer: ask again next time
     if lifetime <= 0:
         return
+    # Refusals live in their own store: a flood of junk tokens can only push out other
+    # refusals, never a signed-in user's entry.
+    store = _cache if verdict.allowed else _refused
     with _cache_lock:
-        if len(_cache) >= CACHE_LIMIT:
-            for stale in [k for k, (_, until) in _cache.items() if until <= now]:
-                del _cache[stale]
-            if len(_cache) >= CACHE_LIMIT:
-                _cache.pop(next(iter(_cache)))
-        _cache[key] = (verdict, now + lifetime)
+        if len(store) >= CACHE_LIMIT:
+            for stale in [k for k, (_, until) in store.items() if until <= now]:
+                del store[stale]
+            if len(store) >= CACHE_LIMIT:
+                store.pop(next(iter(store)))
+        store[key] = (verdict, now + lifetime)
 
 
 def _read_user(body: str) -> Tuple[bool, str]:
@@ -210,6 +221,10 @@ def verify(token: Optional[str]) -> Verdict:
     if not token:
         _log_refusal(f"no {s.selfserve_cookie_name} cookie in the request")
         return Verdict(REFUSED, reason="No Self Serve login was presented.")
+    if len(token) > 4096 or token.count(".") != 2:
+        # Not a JWT at all: refused without asking the portal, so junk cookies cost it nothing.
+        _log_refusal("the cookie is not a JWT")
+        return Verdict(REFUSED, reason="The Self Serve login is not valid.")
     exp = token_expiry(token)
     if exp is not None and exp <= time.time():
         _log_refusal("the token's exp has passed")
@@ -217,21 +232,28 @@ def verify(token: Optional[str]) -> Verdict:
 
     key = _digest(token)
     with _cache_lock:
-        cached = _cache.get(key)
+        cached = _cache.get(key) or _refused.get(key)
         if cached is not None and cached[1] > time.time():
             return cached[0]
         lock = _key_locks.setdefault(key, threading.Lock())
     # Requests that arrive together for the same new token share one call to the portal.
     with lock:
         with _cache_lock:
-            cached = _cache.get(key)
+            cached = _cache.get(key) or _refused.get(key)
             if cached is not None and cached[1] > time.time():
                 return cached[0]
+        if not _portal_slots.acquire(timeout=PORTAL_WAIT_S):
+            logging.warning("Self Serve login checks are saturated; answering 'cannot verify'")
+            with _cache_lock:
+                _key_locks.pop(key, None)
+            return Verdict(UNVERIFIABLE, reason="The login service is busy. Try again shortly.")
         try:
             verdict = _ask_portal(token)
         except Exception as e:
             logging.warning(f"The Self Serve login check failed: {type(e).__name__}")
             verdict = Verdict(UNVERIFIABLE, reason="The Self Serve login could not be checked.")
+        finally:
+            _portal_slots.release()
         _remember(key, verdict, token)
     with _cache_lock:
         _key_locks.pop(key, None)

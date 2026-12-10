@@ -71,9 +71,14 @@ def _safe_segment(name: str) -> str:
 
 
 # -------------------------------------------------------------------- input URLs ---
+# Carrier-grade NAT space: not "private" to Python, but AWS VPCs can use it for secondary CIDRs.
+_SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_blocked_ip(ip: ipaddress._BaseAddress) -> bool:
     return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-            or ip.is_reserved or ip.is_unspecified)
+            or ip.is_reserved or ip.is_unspecified
+            or (ip.version == 4 and ip in _SHARED_ADDRESS_SPACE))
 
 
 def _resolve(host: str):
@@ -120,9 +125,12 @@ def check_input_url(url: str, field: str = "Input URL", settings=None) -> None:
         literal = ipaddress.ip_address(host)
         addresses = {literal}
     except ValueError:
-        if s.input_allow_private_hosts:
-            return
-        addresses = _resolve(host)
+        try:
+            addresses = _resolve(host)
+        except UnsafeRequest:
+            if s.input_allow_private_hosts:
+                return        # local development: an unresolvable name is FFmpeg's problem
+            raise
 
     for ip in addresses:
         if str(ip) in _METADATA_HOSTS:

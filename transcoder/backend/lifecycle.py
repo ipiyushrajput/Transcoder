@@ -252,9 +252,14 @@ def prune_retained(settings, session_factory=None) -> int:
     removed = []
     if root.exists() and settings.retained_package_hours > 0:
         cutoff = time.time() - settings.retained_package_hours * 3600
+        try:
+            from vod_transcoder import list_active_vod_jobs
+            busy = {j["job_id"] for j in list_active_vod_jobs()}   # a retry in progress
+        except Exception:
+            busy = set()
         for d in root.iterdir():
             try:
-                if d.is_dir() and _newest_mtime(d) < cutoff:
+                if d.is_dir() and d.name not in busy and _newest_mtime(d) < cutoff:
                     shutil.rmtree(d, ignore_errors=True)
                     removed.append(str(d))
             except OSError:

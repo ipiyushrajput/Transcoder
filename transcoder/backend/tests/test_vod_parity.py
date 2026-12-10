@@ -267,7 +267,8 @@ def _package(tmp_path):
 
 def test_publish_puts_master_last_and_removes_stale_objects(s3, tmp_path):
     from s3_uploader import publish_vod_package
-    s3.put_object(Bucket="out", Key="show/old_segment.ts", Body=b"old")
+    s3.put_object(Bucket="out", Key="show/segment_720p_oldrun00_00001.ts", Body=b"old")
+    s3.put_object(Bucket="out", Key="show/ep2/master.m3u8", Body=b"another job")  # never touched
     order = []
     real = s3.upload_file
 
@@ -278,7 +279,7 @@ def test_publish_puts_master_last_and_removes_stale_objects(s3, tmp_path):
     res = publish_vod_package(str(_package(tmp_path)), "out", "show", s3, threads=4)
     assert order[-1] == "show/master.m3u8" and order[0] == "show/s1.ts"
     keys = {o["Key"] for o in s3.list_objects_v2(Bucket="out")["Contents"]}
-    assert keys == {"show/master.m3u8", "show/variant_1.m3u8", "show/s1.ts"}
+    assert keys == {"show/master.m3u8", "show/variant_1.m3u8", "show/s1.ts", "show/ep2/master.m3u8"}
     assert res["stale_removed"] == 1
     head = s3.head_object(Bucket="out", Key="show/master.m3u8")
     assert head["ContentType"] == "application/vnd.apple.mpegurl"

@@ -536,13 +536,19 @@ function LogsModal({ job, jobs, onClose }: { job: Job | null; jobs: Job[]; onClo
   const current = job ? jobs.find((j) => j.job_id === job.job_id) ?? job : null
   const running = current?.status === 'RUNNING'
   const [kind, setKind] = useState<'job' | 'ffmpeg' | 'error'>('job')
-  useEffect(() => setKind('job'), [job?.job_id])
+  // Polling stops after 15 minutes: the job list (and so `running`) refreshes only hourly.
+  const [openedAt, setOpenedAt] = useState(() => Date.now())
+  useEffect(() => {
+    setKind('job')
+    setOpenedAt(Date.now())
+  }, [job?.job_id])
   const lines = kind === 'ffmpeg' ? 1000 : 300
   const logs = useQuery({
     queryKey: ['logs', job?.job_id, kind],
     queryFn: () => api.getJobLogs(job!.job_id, lines, kind),
     enabled: !!job,
-    refetchInterval: running ? 30_000 : false,  // paused while the tab is hidden
+    // Every 30 s while the job runs (paused in a hidden tab), for at most 15 minutes.
+    refetchInterval: () => (running && Date.now() - openedAt < 15 * 60_000 ? 30_000 : false),
     refetchOnMount: 'always',
   })
   const bottom = useRef<HTMLSpanElement>(null)

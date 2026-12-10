@@ -122,6 +122,13 @@ for _t in TEMPLATES.values():
         _v.pop("sample_rate", None)
 
 
+def _int_arg(name: str, default: int) -> int:
+    try:
+        return int(request.args.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 @common_bp.route("/templates", methods=["GET"])
 def get_templates():
     """Serve quick templates. AV1 templates are remapped to an AV1 encoder this
@@ -165,12 +172,15 @@ def get_av1_encoders():
 
 @common_bp.route("/probe", methods=["POST"])
 def probe_input():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
     url = data.get("url", "").strip()
     if not url:
         return jsonify({"error": "URL is required"}), 400
 
     validation = validate_input_url(url)
+    if validation.get("busy"):
+        return jsonify({"error": validation["message"]}), 429
     probe_info = None
     if validation.get("probe"):
         probe_info = parse_probe_info(validation["probe"])
@@ -190,8 +200,8 @@ def list_jobs():
         return jsonify({"error": "Database unavailable"}), 503
 
     try:
-        page = int(request.args.get("page", 1))
-        per_page = int(request.args.get("per_page", 20))
+        page = max(1, _int_arg("page", 1))
+        per_page = min(200, max(1, _int_arg("per_page", 20)))
         job_type = request.args.get("type")
         status = request.args.get("status")
 
@@ -239,7 +249,8 @@ def list_jobs():
         }), 200
     except Exception as e:
         logging.error(f"List jobs error: {e}")
-        return jsonify({"error": str(e)}), 500
+        logging.exception("Request failed")
+        return jsonify({"error": f"The request failed ({type(e).__name__}); see the server log."}), 500
     finally:
         close_db(db)
 
@@ -302,14 +313,15 @@ def get_job(job_id):
         return jsonify(job_data), 200
     except Exception as e:
         logging.error(f"Get job error: {e}")
-        return jsonify({"error": str(e)}), 500
+        logging.exception("Request failed")
+        return jsonify({"error": f"The request failed ({type(e).__name__}); see the server log."}), 500
     finally:
         close_db(db)
 
 
 @common_bp.route("/jobs/<job_id>/logs", methods=["GET"])
 def get_job_logs(job_id):
-    tail = min(int(request.args.get("tail", 100)), 20000)
+    tail = min(20000, max(1, _int_arg("tail", 100)))
     log_type = request.args.get("type", "job")
     db = get_db()
     job = None
@@ -350,7 +362,8 @@ def delete_job(job_id):
         return jsonify({"message": "Job deleted"}), 200
     except Exception as e:
         db.rollback()
-        return jsonify({"error": str(e)}), 500
+        logging.exception("Request failed")
+        return jsonify({"error": f"The request failed ({type(e).__name__}); see the server log."}), 500
     finally:
         close_db(db)
 

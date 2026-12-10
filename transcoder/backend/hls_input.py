@@ -304,8 +304,10 @@ def resolve_live_input(url: str,
         try:
             guard(best["url"])
         except Exception as e:
+            # Not a fallback to the master: FFmpeg's HLS reader would open that same variant
+            # itself. The caller refuses the start.
             result["error"] = f"The selected variant URL was refused: {e}"
-            result["warnings"].append(f"{result['error']} Using the master URL as-is.")
+            result["refused"] = True
             return result
 
     result["selected_variant"] = best

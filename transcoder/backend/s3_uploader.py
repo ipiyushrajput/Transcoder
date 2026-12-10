@@ -16,6 +16,7 @@ stale window.
 """
 import glob
 import logging
+import re
 import os
 import threading
 import time
@@ -112,6 +113,10 @@ class S3UploadHandler(FileSystemEventHandler):
                         os.remove(local_path)
                     except OSError:
                         pass
+                    # Gone from disk, so nothing to remember: a 24/7 channel would otherwise
+                    # keep one entry per segment for ever.
+                    with self._lock:
+                        self.uploaded.pop(local_path, None)
                 return True
             except Exception as e:
                 if attempt == retries - 1:
@@ -187,6 +192,24 @@ def build_s3_client():
     return boto3.client("s3", **kwargs)
 
 
+_S3_SEGMENT = re.compile(r"^[A-Za-z0-9._\-]+$")
+
+
+def s3_path_problem(path: str) -> str:
+    """Why a job's s3_path cannot be used, or ''. Each part must be a plain name: an empty
+    path, '/', '..' or odd characters could aim a job (and its cleanup) at other content."""
+    parts = [p for p in (path or "").strip().strip("/").split("/")]
+    if not path or not path.strip().strip("/"):
+        return ""          # empty: the job name is used
+    for part in parts:
+        if not part or part in (".", "..") or not _S3_SEGMENT.match(part):
+            return ("The S3 path may contain only letters, digits, '.', '-', '_' and '/' "
+                    "between non-empty names.")
+    if len(parts) > 10:
+        return "The S3 path is too deep (at most 10 levels)."
+    return ""
+
+
 def effective_s3_location(job_config: dict, default_name: str = ""):
     """(bucket, key_prefix) a job writes to.
 
@@ -195,7 +218,11 @@ def effective_s3_location(job_config: dict, default_name: str = ""):
     from config import get_settings
     s = get_settings()
     bucket = (job_config.get("s3_bucket") or s.s3_bucket or "").strip()
-    path = (job_config.get("s3_path") or default_name or "").strip().strip("/")
+    # Never empty: an empty path part would make the job's folder the whole environment
+    # prefix, and its stale-object cleanup would then reach every other job's output.
+    path = (job_config.get("s3_path") or "").strip().strip("/")
+    if not path:
+        path = re.sub(r"[^A-Za-z0-9._\-]", "_", (default_name or "").strip()).strip("._") or "untitled"
     prefix = "/".join(part for part in (s.s3_prefix, path) if part)
     return bucket, prefix
 
@@ -377,8 +404,22 @@ def publish_vod_package(local_dir: str, bucket: str, prefix: str, s3_client=None
             "keys": keys}
 
 
+_PACKAGE_FILE = re.compile(
+    r"^(variant_[\w-]+\.m3u8|segment_[\w-]+\.(ts|m4s|mp4)|init_[\w-]+\.mp4|sub_[\w-]+\.(m3u8|vtt)"
+    r"|[\w-]+\.m3u8|[\w-]+\.mp4)$")
+
+
+def _is_package_object(prefix: str, key: str) -> bool:
+    """Only files this transcoder writes, directly in the package folder (or its
+    thumbnails/), are ever cleaned up: never another job's folder nested below it."""
+    rest = key[len(prefix) + 1:]
+    if rest.startswith("thumbnails/"):
+        return re.fullmatch(r"thumbnails/thumb_\d+\.jpg", rest) is not None
+    return "/" not in rest and _PACKAGE_FILE.match(rest) is not None
+
+
 def remove_stale_objects(client, bucket: str, prefix: str, keep_keys, log=logging.info) -> dict:
-    """Delete objects under ``prefix/`` that are not part of the new package. Runs only
+    """Delete this package's own leftovers from an earlier run under ``prefix/``. Runs only
     after the new package is fully uploaded and verified; failures are warnings only."""
     prefix = (prefix or "").strip("/")
     if not prefix:
@@ -387,7 +428,8 @@ def remove_stale_objects(client, bucket: str, prefix: str, keep_keys, log=loggin
     try:
         for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket,
                                                                       Prefix=f"{prefix}/"):
-            stale.extend(o["Key"] for o in page.get("Contents", []) if o["Key"] not in keep_keys)
+            stale.extend(o["Key"] for o in page.get("Contents", [])
+                         if o["Key"] not in keep_keys and _is_package_object(prefix, o["Key"]))
     except Exception as e:
         logging.warning(f"Could not list s3://{bucket}/{prefix} for stale objects: {e}")
         return {"deleted": 0, "failed": 0}

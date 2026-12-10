@@ -21,12 +21,19 @@ def _read_webvtt_source(subtitle_url: str) -> Optional[str]:
         if subtitle_url.lower().startswith(("http://", "https://")):
             if not subtitle_url.lower().split("?")[0].endswith(".vtt"):
                 return None
+            import time
             import requests
-            r = requests.get(subtitle_url, timeout=60)
-            r.raise_for_status()
-            if len(r.content) > 50 * 1024 * 1024:
-                return None
-            text = r.content.decode("utf-8-sig", errors="replace")
+            limit, deadline = 50 * 1024 * 1024, time.monotonic() + 120
+            chunks, size = [], 0
+            with requests.get(subtitle_url, timeout=30, stream=True) as r:
+                r.raise_for_status()
+                for chunk in r.iter_content(64 * 1024):
+                    size += len(chunk)
+                    if size > limit or time.monotonic() > deadline:
+                        logging.warning("Subtitle file too large or too slow; not read")
+                        return None
+                    chunks.append(chunk)
+            text = b"".join(chunks).decode("utf-8-sig", errors="replace")
         else:
             path = Path(subtitle_url[7:] if subtitle_url.startswith("file://") else subtitle_url)
             if not path.is_file():
@@ -191,7 +198,7 @@ def segment_vtt_for_hls(merged_cues: List[Tuple[float, float, str]],
                         lang: str = "en",
                         start_number: int = 1,
                         mpegts_base_90k: int = 126000,
-                        min_overlap: float = 0.1) -> Optional[str]:
+                        min_overlap: float = 0.1, name_tag: str = "") -> Optional[str]:
     """Write one VTT per video segment (aligned to video segment durations) and
     a matching HLS playlist. Returns the playlist path.
 
@@ -214,7 +221,7 @@ def segment_vtt_for_hls(merged_cues: List[Tuple[float, float, str]],
     for seg_idx, (seg_start, seg_end, _f, _l) in enumerate(video_segments):
         seg_dur = seg_end - seg_start
         seg_num = start_number + seg_idx
-        out_filename = f"sub_{lang}_{seg_num:05d}.vtt"
+        out_filename = f"sub_{lang}{'_' + name_tag if name_tag else ''}_{seg_num:05d}.vtt"
         out_filepath = output_path / out_filename
 
         mpegts = mpegts_base_90k + int(round(seg_start * 90000))

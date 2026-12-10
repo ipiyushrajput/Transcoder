@@ -438,6 +438,9 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     from safety import check_input_url
     resolution = resolve_live_input(input_url, input_type,
                                     guard=lambda u: check_input_url(u, "Variant URL"))
+    if resolution.get("refused"):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"success": False, "error": resolution["error"]}
     for warn in resolution.get("warnings", []):
         logging.warning(f"[LIVE:{name}] {warn}")
     if resolution.get("is_master") and resolution.get("selected_variant"):
@@ -459,6 +462,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     if output_type == "RTMP":
         rtmp_url = channel_config.get("rtmp_output_url", "")
         if not rtmp_url:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": "RTMP output URL required"}
         ffmpeg_cmd = build_live_rtmp_passthrough_command(
             source_url, rtmp_url, ffmpeg_path, loop_input=loop_active)
@@ -504,8 +508,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         )
 
     safe_name = _sanitize_filename(name)
-    os.makedirs(_LOGS_DIR, exist_ok=True)
-    log_path = os.path.join(_LOGS_DIR, f"{safe_name}_live.log")
+    # The id is part of the name: two channels with the same name never share a log.
+    log_path = os.path.join(_LOGS_DIR, f"{safe_name}_{channel_id[:8]}_live.log")
     _channel_log_paths[channel_id] = log_path
     logging.info(f"[LIVE:{name}] FFmpeg cmd: {redact(' '.join(ffmpeg_cmd))}")
     logging.info(f"[LIVE:{name}] FFmpeg log: {log_path}")
@@ -533,9 +537,19 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     # segments together regardless of OS path separators.
     ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants) or dest == "MEDIAPACKAGE")) else None
     from logging_setup import rotate_channel_log
-    rotate_channel_log(log_path)
-    with open(log_path, "w") as log_f:
-        process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
+    try:
+        os.makedirs(_LOGS_DIR, exist_ok=True)
+        rotate_channel_log(log_path)
+        # Append mode (O_APPEND): after logrotate's copytruncate FFmpeg writes at the new end
+        # of the file instead of its old offset (which left the file full of NUL bytes).
+        with open(log_path, "a") as log_f:
+            process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
+    except Exception as e:
+        logging.error(f"[LIVE:{name}] FFmpeg could not start: {e}")
+        _stop_watchers({"observer": observer, "handler": handler, "periodic": periodic})
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _channel_log_paths.pop(channel_id, None)
+        return {"success": False, "error": f"FFmpeg could not start: {e}"}
 
     lock = threading.Lock()
     _live_locks[channel_id] = lock
@@ -631,10 +645,13 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
     row the channel is marked FAILED instead of spinning.
     """
     consecutive_fast = 0
+    # The run this monitor supervises: an Edit replaces it with a new run (and a new monitor)
+    # under the same channel id, and this monitor must then leave the new run alone.
+    own = _live_channels.get(channel_id)
 
     while True:
         pinfo = _live_channels.get(channel_id)
-        if not pinfo:
+        if not pinfo or pinfo is not own:
             return
         process = pinfo["process"]
         name = pinfo["channel_config"].get("name", channel_id)
@@ -790,19 +807,35 @@ def list_active_live_channels() -> list:
     ]
 
 
-def get_live_channel_logs(channel_id: str, tail: int = 100) -> str:
-    """Get last N lines of FFmpeg log. Works for running AND finished channels."""
+def _live_log_path(channel_id: str) -> str:
     pinfo = _live_channels.get(channel_id)
     if pinfo:
-        log_path = pinfo.get("log_path", "")
-    else:
-        log_path = _channel_log_paths.get(channel_id, "")
+        return pinfo.get("log_path", "")
+    path = _channel_log_paths.get(channel_id, "")
+    if path:
+        return path
+    # After a restart the in-memory map is empty: the file name carries the id.
+    import glob
+    found = sorted(glob.glob(os.path.join(_LOGS_DIR, f"*_{channel_id[:8]}_live.log")))
+    return found[-1] if found else ""
 
+
+def get_live_channel_logs(channel_id: str, tail: int = 100, max_bytes: int = 1024 * 1024) -> str:
+    """The last `tail` lines of a channel's FFmpeg log (running or finished). Only the end of
+    the file is read, NUL bytes are dropped, and credentials in URLs are masked: FFmpeg prints
+    the ingest URL, password included, in its own error messages."""
+    log_path = _live_log_path(channel_id)
     if not log_path or not os.path.exists(log_path):
         return ""
     try:
-        with open(log_path, "r", errors="replace") as f:
-            lines = f.readlines()
-        return "".join(lines[-tail:])
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().replace(b"\x00", b"").decode("utf-8", errors="replace")
+        lines = data.splitlines(keepends=True)
+        if size > max_bytes and lines:
+            lines = lines[1:]          # the first line is probably cut
+        return redact("".join(lines[-tail:]))
     except Exception:
         return ""

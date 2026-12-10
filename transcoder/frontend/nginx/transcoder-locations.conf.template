@@ -72,6 +72,7 @@ location = ${TRANSCODER_BASE_PATH}/healthz {
 
 # The backend's health (database, FFmpeg, AV1 encoders, disk) as JSON.
 location = ${TRANSCODER_BASE_PATH}/health {
+    limit_req zone=transcoder_api burst=20 nodelay;
     auth_request ${TRANSCODER_BASE_PATH}/_auth;
     auth_request_set $tc_login $upstream_http_x_login_url;
     error_page 401 = @transcoder_refused;
@@ -128,6 +129,7 @@ location ${TRANSCODER_BASE_PATH}/api/ {
 # The pages (/jobs, /vod, /live): each is a full page load of the app, so every visit is
 # checked here. An unknown path is the app, not a 404. Nested locations inherit the check.
 location ${TRANSCODER_BASE_PATH}/ {
+    limit_req zone=transcoder_page burst=60 nodelay;
     gzip on;
     gzip_types text/css application/javascript image/svg+xml;
     gzip_min_length 1024;

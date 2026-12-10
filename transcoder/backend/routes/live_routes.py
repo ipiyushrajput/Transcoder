@@ -1,5 +1,6 @@
 import uuid
 import logging
+import threading
 from datetime import datetime
 from flask import Blueprint, request, jsonify
 from database import get_db, close_db, Job, JobVariant
@@ -90,12 +91,15 @@ def _update_live_status_in_db(channel_id: str, status: str, pid: int = None, err
 
 @live_bp.route("/validate-input", methods=["POST"])
 def validate_input():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
     url = data.get("url", "").strip()
     if not url:
         return jsonify({"error": "URL is required"}), 400
 
     result = validate_input_url(url)
+    if result.get("busy"):
+        return jsonify({"error": result["message"]}), 429
     probe_info = None
     if result.get("probe"):
         probe_info = parse_probe_info(result["probe"])
@@ -126,8 +130,8 @@ def _build_channel_config(data: dict, channel_id: str) -> dict:
         "mediapackage_password": data.get("mediapackage_password", ""),
         "rtmp_output_url": data.get("rtmp_output_url", ""),
         "master_filename": data.get("master_filename", "live"),
-        "segment_length": int(data.get("segment_length", 4)),
-        "hls_list_size": int(data.get("hls_list_size", 6)),
+        "segment_length": int(float(data.get("segment_length") or 4)),
+        "hls_list_size": int(float(data.get("hls_list_size") or 6)),
         "hls_flags": data.get("hls_flags", "delete_segments+append_list"),
         "preset": data.get("preset", "ultrafast"),
         "loop_input": bool(data.get("loop_input", False)),
@@ -138,6 +142,14 @@ def _build_channel_config(data: dict, channel_id: str) -> dict:
 
 def _validate_channel_request(data: dict):
     """Returns an (error_message, status) tuple, or (None, None) when valid."""
+    from routes.vod_routes import _is_num, validate_common
+    from s3_uploader import s3_path_problem
+    err = validate_common(data) or s3_path_problem(data.get("s3_path") or "")
+    if err:
+        return err, 400
+    for key, lo, hi in (("segment_length", 1, 30), ("hls_list_size", 1, 100)):
+        if data.get(key) not in (None, "") and (not _is_num(data[key]) or not lo <= float(data[key]) <= hi):
+            return f"{key} must be {lo} to {hi}", 400
     for field in ("input_url", "variants"):
         if not data.get(field):
             return f"Missing required field: {field}", 400
@@ -181,7 +193,7 @@ def _validate_channel_request(data: dict):
 
 @live_bp.route("/start", methods=["POST"])
 def start_channel():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
 
     err, code = _validate_channel_request(data)
     if err:
@@ -213,13 +225,30 @@ def start_channel():
 
 @live_bp.route("/stop", methods=["POST"])
 def stop_channel():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
     channel_id = data.get("channel_id", "").strip()
     if not channel_id:
         return jsonify({"error": "channel_id is required"}), 400
 
     result = stop_live_channel(channel_id, db_update_callback=_update_live_status_in_db)
     if not result["success"]:
+        # Not running in this process, but the database may still say RUNNING (a failed
+        # restart, a crash): record it as stopped so the row can be cleaned up.
+        db = get_db()
+        if db is not None:
+            try:
+                job = db.query(Job).filter(Job.job_id == channel_id, Job.type == "LIVE").first()
+                if job and job.status in ("RUNNING", "PENDING"):
+                    job.status = "STOPPED"
+                    job.completed_at = datetime.utcnow()
+                    db.commit()
+                    return jsonify({"message": "Channel was not running; marked stopped",
+                                    "channel_id": channel_id}), 200
+            except Exception:
+                db.rollback()
+            finally:
+                close_db(db)
         return jsonify({"error": result.get("error", "Failed to stop channel")}), 400
 
     return jsonify({"message": result["message"], "channel_id": channel_id}), 200
@@ -270,8 +299,31 @@ def _apply_config_to_job(db, job: Job, cfg: dict, playback_url: str, status: str
         db.add(_variant_row(job.job_id, v))
 
 
+_update_locks = {}
+_update_locks_guard = threading.Lock()
+
+
 @live_bp.route("/update", methods=["POST"])
 def update_channel():
+    """One update per channel at a time: two overlapping edits would both start FFmpeg and
+    the first would no longer be tracked."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "The request body must be a JSON object."}), 400
+    channel_id = str(body.get("channel_id") or "").strip()
+    with _update_locks_guard:
+        lock = _update_locks.setdefault(channel_id, threading.Lock())
+    if not lock.acquire(blocking=False):
+        return jsonify({"error": "This channel is already being updated."}), 409
+    try:
+        return _update_channel()
+    finally:
+        lock.release()
+        with _update_locks_guard:
+            _update_locks.pop(channel_id, None)
+
+
+def _update_channel():  # noqa: C901
     """Update an EXISTING live channel in place — never create a duplicate.
 
     Flow:
@@ -282,8 +334,10 @@ def update_channel():
       4. Restart (was running) or start (was stopped) that same channel_id,
          unless auto_start=false, in which case only the config is saved.
     """
-    data = request.get_json() or {}
-    channel_id = (data.get("channel_id") or "").strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "The request body must be a JSON object."}), 400
+    channel_id = str(data.get("channel_id") or "").strip()
     if not channel_id:
         return jsonify({"error": "channel_id is required"}), 400
 
@@ -303,6 +357,12 @@ def update_channel():
 
         was_running = job.status == "RUNNING"
         auto_start = bool(data.get("auto_start", True))
+        running_here = channel_id in {c.get("channel_id") for c in list_active_live_channels()}
+        if auto_start and not running_here:
+            cap = get_settings().max_live_channels
+            if len(list_active_live_channels()) >= cap:
+                return jsonify({"error": f"The maximum of {cap} live channels is already "
+                                         f"running. Stop one first."}), 429
 
         # 1) Stop the existing process before changing anything.
         if was_running:
@@ -325,6 +385,12 @@ def update_channel():
             result = start_live_channel(channel_config,
                                         db_update_callback=_update_live_status_in_db)
             if not result.get("success"):
+                # The old run is stopped and the new one did not start: say so on the row,
+                # so it can be stopped, edited again or deleted.
+                job.status = "FAILED"
+                job.completed_at = datetime.utcnow()
+                job.error_message = f"Restart after edit failed: {result.get('error')}"[-8000:]
+                db.commit()
                 return jsonify({"error": result.get("error", "Failed to restart channel")}), 500
             playback_url = result.get("playback_url", playback_url)
 
@@ -344,6 +410,7 @@ def update_channel():
     except Exception as e:
         db.rollback()
         logging.error(f"Live update failed: {e}")
-        return jsonify({"error": str(e)}), 500
+        logging.exception("Live update failed")
+        return jsonify({"error": f"The update failed ({type(e).__name__}); see the server log."}), 500
     finally:
         close_db(db)

@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import uuid
 from datetime import datetime
 
@@ -145,11 +146,46 @@ def _update_job_status_in_db(job_id: str, status: str, pid: int = None, error_me
 # Validation
 # ----------------------------------------------------------------------------
 def _is_num(x) -> bool:
-    try:
-        float(x)
-        return True
-    except (TypeError, ValueError):
+    """A finite number (or numeric string). Booleans, inf and NaN are not numbers here."""
+    import math
+    if isinstance(x, bool):
         return False
+    try:
+        return math.isfinite(float(x))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
+
+
+def validate_common(data) -> str:
+    """Shape checks every start/update request shares. Returns an error or ''."""
+    if not isinstance(data, dict):
+        return "The request body must be a JSON object."
+    if not isinstance(data.get("variants"), list) or not all(isinstance(v, dict) for v in data["variants"]):
+        return "variants must be a list of objects"
+    if len(data["variants"]) > 12:
+        return "At most 12 renditions"
+    mf = data.get("master_filename")
+    if mf not in (None, "") and not _NAME_RE.match(str(mf)):
+        return "The master playlist name may contain only letters, digits, '-' and '_' (at most 64)."
+    for key, limit in (("name", 200), ("input_url", 2000), ("subtitle_url", 2000), ("s3_bucket", 63),
+                       ("s3_path", 400), ("s3_cloudfront_domain", 400), ("local_path", 400),
+                       ("mediapackage_url", 450), ("mediapackage_user", 200),
+                       ("mediapackage_password", 200), ("rtmp_output_url", 450),
+                       ("subtitle_language", 10), ("preset", 40), ("hls_flags", 90)):
+        val = data.get(key)
+        if val is not None and not isinstance(val, (str, int, float)):
+            return f"{key} must be a string"
+        if val is not None and len(str(val)) > limit:
+            return f"{key} is longer than {limit} characters"
+    clips = data.get("clips")
+    if clips is not None and (not isinstance(clips, list) or not all(isinstance(c, dict) for c in clips)):
+        return "clips must be a list of objects"
+    if clips and len(clips) > 200:
+        return "At most 200 clips per job"
+    return ""
 
 
 def validate_variant(i: int, v: dict, vod: bool = True):
@@ -175,7 +211,7 @@ def validate_variant(i: int, v: dict, vod: bool = True):
             return f"{tag}: CRF must be a number from 0 to 51"
         if not _is_num(v.get("maxrate") or v.get("video_bitrate")):
             return f"{tag}: capped CRF needs a max rate (or a video bitrate)"
-    elif not _is_num(v.get("video_bitrate")) or int(float(v["video_bitrate"])) <= 0:
+    elif not _is_num(v.get("video_bitrate")) or not 1000 <= float(v["video_bitrate"]) <= 200_000_000:
         return f"{tag}: video_bitrate is required"
     for k in ("maxrate", "bufsize"):
         if v.get(k) not in (None, "") and (not _is_num(v[k]) or float(v[k]) <= 0):
@@ -197,7 +233,8 @@ def validate_variant(i: int, v: dict, vod: bool = True):
     if v.get("audio_bitrate") not in (None, ""):
         if not _is_num(v["audio_bitrate"]) or not (32000 <= int(float(v["audio_bitrate"])) <= 512000):
             return f"{tag}: audio bitrate must be 32k..512k"
-    if v.get("threads") not in (None, "") and (not _is_num(v["threads"]) or not 0 <= int(v["threads"]) <= 64):
+    if v.get("threads") not in (None, "") and (not _is_num(v["threads"]) or float(v["threads"]) != int(float(v["threads"]))
+                                                or not 0 <= int(float(v["threads"])) <= 64):
         return f"{tag}: threads must be 0 (auto) .. 64"
     extra = (v.get("extra_params") or "").strip()
     if extra and not re.match(r"^[A-Za-z0-9_=:.,+\-/]*$", extra):
@@ -263,7 +300,8 @@ def _validate_clips(clips) -> str:
 # ----------------------------------------------------------------------------
 @vod_bp.route("/validate-input", methods=["POST"])
 def validate_input():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
     url = data.get("url", "").strip()
     if not url:
         return jsonify({"error": "URL is required"}), 400
@@ -271,15 +309,43 @@ def validate_input():
         return jsonify({"valid": True, "message": "S3 input: read with the instance role when "
                                                   "the job runs.", "probe": None}), 200
     result = validate_input_url(url)
+    if result.get("busy"):
+        return jsonify({"error": result["message"]}), 429
     probe_info = parse_probe_info(result["probe"]) if result.get("probe") else None
     return jsonify({"valid": result["valid"], "message": result["message"],
                     "probe": probe_info}), 200 if result["valid"] else 400
 
 
+# One submission at a time passes the "is there room?" check and is saved and queued, so two
+# simultaneous requests can neither both take the last slot nor both claim one
+# Idempotency-Key. Each pass is a quick database insert.
+_submit_lock = threading.Lock()
+
+
+def _prior_for_key(idem, req_hash):
+    """The response for an Idempotency-Key already used, or None."""
+    db = get_db()
+    if not db:
+        return None
+    try:
+        prior = db.query(Job).filter(Job.idempotency_key == idem).first()
+        if not prior:
+            return None
+        if prior.request_hash != req_hash:
+            return jsonify({"error": "This Idempotency-Key was used with a different request."}), 422
+        return jsonify({"message": "VOD job already submitted", "job_id": prior.job_id,
+                        "status": prior.status, "playback_url": prior.playback_url}), 200
+    finally:
+        close_db(db)
+
+
 @vod_bp.route("/start", methods=["POST"])
 def start_job():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
     s = get_settings()
+    err = validate_common(data)
+    if err:
+        return jsonify({"error": err}), 400
 
     for field in ("input_url", "variants"):
         if not data.get(field):
@@ -337,6 +403,9 @@ def start_job():
     url_error = check_job_urls(data)
     if url_error:
         return jsonify({"error": url_error}), 400
+    from s3_uploader import s3_path_problem
+    if s3_path_problem(data.get("s3_path") or ""):
+        return jsonify({"error": s3_path_problem(data.get("s3_path") or "")}), 400
     s3_error = check_s3_destination(data)
     if s3_error:
         return jsonify({"error": s3_error}), 400
@@ -346,27 +415,20 @@ def start_job():
         except UnsafeRequest as e:
             return jsonify({"error": str(e)}), 400
 
-    # Idempotency-Key: the same key and payload return the job already created.
-    idem = (request.headers.get("Idempotency-Key") or "").strip()[:128] or None
-    req_hash = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
-    if idem:
-        db = get_db()
-        if db:
-            try:
-                prior = db.query(Job).filter(Job.idempotency_key == idem).first()
-                if prior:
-                    if prior.request_hash != req_hash:
-                        return jsonify({"error": "This Idempotency-Key was used with a "
-                                                 "different request."}), 422
-                    return jsonify({"message": "VOD job already submitted", "job_id": prior.job_id,
-                                    "status": prior.status,
-                                    "playback_url": prior.playback_url}), 200
-            finally:
-                close_db(db)
-
     space_error = ensure_free_space()
     if space_error:
         return jsonify({"error": space_error}), 507
+    idem = (request.headers.get("Idempotency-Key") or "").strip()[:128] or None
+    req_hash = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+    with _submit_lock:
+        return _submit(data, s, dest, seg, variants, idem, req_hash)
+
+
+def _submit(data, s, dest, seg, variants, idem, req_hash):
+    if idem:
+        prior = _prior_for_key(idem, req_hash)
+        if prior is not None:
+            return prior
     capacity = s.max_vod_jobs + max(0, s.max_queued_vod_jobs)
     if running_count() + queued_count() >= capacity:
         resp = jsonify({"error": f"The VOD queue is full ({s.max_vod_jobs} running, "
@@ -418,7 +480,8 @@ def start_job():
 
 @vod_bp.route("/stop", methods=["POST"])
 def stop_job():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
     job_id = (data.get("job_id") or "").strip()
     if not job_id:
         return jsonify({"error": "job_id is required"}), 400
@@ -455,9 +518,8 @@ def retry_upload_route(job_id):
         path = job.retained_path
     finally:
         close_db(db)
-    if get_vod_job_status(job_id).get("status") != "NOT_FOUND":
+    if not retry_upload(job_id, cfg, path, update_job_fields):
         return jsonify({"error": "The job is already running."}), 409
-    retry_upload(job_id, cfg, path, update_job_fields)
     return jsonify({"message": "Upload retry started", "job_id": job_id}), 200
 
 

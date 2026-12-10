@@ -160,15 +160,20 @@ class VodJob:
 
     def run_ffmpeg(self, cmd: List[str], label: str, expected_seconds: float = 0.0,
                    on_progress=None, cwd: Optional[str] = None, check: bool = True) -> str:
+        started_pid = {}
+
         def started(proc):
-            self.current_pids.add(proc.pid)
+            started_pid["pid"] = proc.pid
+            with self._progress_lock:
+                self.current_pids.add(proc.pid)
         try:
             return ffmpeg_runner.run(cmd, label=label, ffmpeg_log=self.ffmpeg_log,
                                      should_cancel=self.should_stop, on_progress=on_progress,
                                      expected_seconds=expected_seconds, cwd=cwd,
                                      on_start=started, check=check)
         finally:
-            self.current_pids.clear()
+            with self._progress_lock:
+                self.current_pids.discard(started_pid.get("pid"))
 
 
 # ----------------------------------------------------------------------------
@@ -226,7 +231,7 @@ def get_vod_job_status(job_id: str) -> dict:
     if not job:
         return {"job_id": job_id, "status": "NOT_FOUND"}
     return {"job_id": job_id, "status": job.status, "stage": job.stage,
-            "started_at": job.started_at, "pid": next(iter(job.current_pids), None),
+            "started_at": job.started_at, "pid": next(iter(list(job.current_pids)), None),
             "progress_pct": 100 if job.status == "COMPLETED" else int(job.progress)}
 
 
@@ -239,7 +244,10 @@ def list_active_vod_jobs() -> list:
 LOG_TYPES = ("job", "error", "ffmpeg")
 
 
-def get_vod_job_logs(job_id: str, tail: int = 100, log_type: str = "job") -> str:
+def get_vod_job_logs(job_id: str, tail: int = 100, log_type: str = "job",
+                     max_bytes: int = 1024 * 1024) -> str:
+    """The last `tail` lines of one of a job's logs. Only the end of the file is read, and
+    credentials or query strings in URLs are masked."""
     log_type = log_type if log_type in LOG_TYPES else "job"
     path = job_log_dir(job_id) / f"{log_type}.log"
     if not path.exists():
@@ -249,9 +257,15 @@ def get_vod_job_logs(job_id: str, tail: int = 100, log_type: str = "job") -> str
         else:
             return ""
     try:
-        with open(path, "r", errors="replace") as f:
-            lines = f.readlines()
-        return "".join(lines[-tail:])
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().decode("utf-8", errors="replace")
+        lines = data.splitlines(keepends=True)
+        if size > max_bytes and lines:
+            lines = lines[1:]
+        return scrub_secrets("".join(lines[-tail:]))
     except OSError:
         return ""
 
@@ -285,23 +299,28 @@ def _run_job(job: VodJob) -> None:
     job.persist(status="RUNNING", started_at=datetime.utcnow(), stage="FETCHING_INPUT")
     job.log(f"Started (worker {threading.current_thread().name})")
 
-    s.work_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir = tempfile.mkdtemp(prefix=f"vod_{job.job_id[:8]}_", dir=str(s.work_dir))
-    reservation = None
     status, error, error_stage, retained = "FAILED", "", None, None
-    ctx = {"tmp_dir": tmp_dir, "output_dir": os.path.join(tmp_dir, "output")}
-    os.makedirs(ctx["output_dir"], exist_ok=True)
+    # The reservation is kept in ctx as soon as it is taken, so it is released whatever
+    # happens afterwards (it used to leak on every failed or cancelled job).
+    ctx = {"tmp_dir": None, "output_dir": None, "reservation": None}
     try:
-        reservation = _pipeline(job, ctx)
+        s.work_dir.mkdir(parents=True, exist_ok=True)
+        ctx["tmp_dir"] = tempfile.mkdtemp(prefix=f"vod_{job.job_id[:8]}_", dir=str(s.work_dir))
+        ctx["output_dir"] = os.path.join(ctx["tmp_dir"], "output")
+        os.makedirs(ctx["output_dir"], exist_ok=True)
+        _pipeline(job, ctx)
         status = "COMPLETED"
     except Cancelled:
         status = "CANCELLED"
     except S3UploadError as e:
-        error, error_stage = str(e), "UPLOADING"
-        retained = _retain_package(job, ctx)
-        if retained:
-            error += ("\nThe finished package was kept on the server so the upload can be "
-                      "retried without transcoding again (Jobs → Retry upload).")
+        if job.cancelled:
+            status = "CANCELLED"        # cancelled during the upload: nothing to keep
+        else:
+            error, error_stage = str(e), "UPLOADING"
+            retained = _retain_package(job, ctx)
+            if retained:
+                error += ("\nThe finished package was kept on the server so the upload can be "
+                          "retried without transcoding again (Jobs → Retry upload).")
     except (JobFailed, FFmpegError, media.ResolveError, ValueError) as e:
         if job.cancelled:
             status = "CANCELLED"
@@ -314,12 +333,13 @@ def _run_job(job: VodJob) -> None:
             error, error_stage = f"{type(e).__name__}: {e}", job.stage
             job.log(traceback.format_exc(), "ERROR")
     finally:
-        if reservation is not None:
-            reservation.release()
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if ctx.get("reservation") is not None:
+            ctx["reservation"].release()
+        if ctx.get("tmp_dir"):
+            shutil.rmtree(ctx["tmp_dir"], ignore_errors=True)
 
     if status == "FAILED":
-        error = error[-8000:]
+        error = scrub_secrets(error)[-8000:]
         job.log(f"FAILED at {error_stage}: {error}", "ERROR")
     job.log(f"--- Transcoder: Status {status} ---")
     job.status = status
@@ -333,6 +353,18 @@ def _run_job(job: VodJob) -> None:
     if status == "FAILED":
         _send_failure_webhook(job, error, error_stage)
     _forget(job)
+
+
+_URL_CREDENTIALS = re.compile(r"(://[^/\s:@]+):[^/\s@]*@")
+_URL_QUERY = re.compile(r"(https?://[^\s?'\"]+)\?[^\s'\"]*")
+
+
+def scrub_secrets(text: str) -> str:
+    """Mask credentials in URLs (user:pass@) and drop query strings (presigned URLs, tokens)
+    from text that is stored, shown or sent out (errors, webhook)."""
+    if not text:
+        return text
+    return _URL_QUERY.sub(r"\1?…", _URL_CREDENTIALS.sub(r"\1:***@", text))
 
 
 def _forget(job: VodJob) -> None:
@@ -413,7 +445,7 @@ def _pipeline(job: VodJob, ctx: dict):
             size = s3_object_size(input_url)
         except Exception as e:
             raise JobFailed(f"Cannot read the S3 input {input_url}: {e}", "FETCHING_INPUT")
-        reservation = _reserve_disk(job, tmp_dir, size)
+        reservation = ctx["reservation"] = _reserve_disk(job, tmp_dir, size)
         local = os.path.join(tmp_dir, "input", os.path.basename(input_url.split("?")[0]) or "input")
         try:
             download_s3_object(input_url, local, should_cancel=job.should_stop, log=job.log)
@@ -450,7 +482,7 @@ def _pipeline(job: VodJob, ctx: dict):
     if reservation is None:
         est = probe.get("size_bytes") or int((probe.get("bit_rate") or 0) / 8
                                              * (probe.get("duration") or 0))
-        reservation = _reserve_disk(job, tmp_dir, est)
+        reservation = ctx["reservation"] = _reserve_disk(job, tmp_dir, est)
 
     try:
         rungs = media.resolve_variants(variants_in, opts, probe, segment_length)
@@ -520,7 +552,8 @@ def _pipeline(job: VodJob, ctx: dict):
 
     # 5. MERGING -----------------------------------------------------------------
     job.set_stage("MERGING")
-    merged_video, merged_audio = _merge(job, per_rung_clips, per_audio_clips, clip_dir)
+    merged_video, merged_audio = _merge(job, per_rung_clips, per_audio_clips, clip_dir,
+                                        [float(d) for d in clip_durs])
 
     def audio_for(r):
         return merged_audio.get(int(r.get("audio_bitrate") or 128000)) if has_audio else None
@@ -542,11 +575,12 @@ def _pipeline(job: VodJob, ctx: dict):
         job.raise_if_cancelled()
         with budget.acquire(PACKAGING_CORES, should_abort=job.should_stop):
             if is_av1(r.get("video_codec", "")):
-                cmd = _fmp4_segment_cmd(merged_video[r["name"]], audio_for(r), r, segment_length)
+                cmd = _fmp4_segment_cmd(merged_video[r["name"]], audio_for(r), r, segment_length,
+                                        run_tag=job.job_id[:8])
                 job.run_ffmpeg(cmd, f"Package {r['name']} (fMP4)", cwd=output_dir)
             else:
                 cmd = _ts_segment_cmd(merged_video[r["name"]], audio_for(r), r["name"],
-                                      output_dir, seg_times)
+                                      output_dir, seg_times, run_tag=job.job_id[:8])
                 job.run_ffmpeg(cmd, f"Package {r['name']}")
                 if _normalize_variant_playlist(os.path.join(output_dir, f"variant_{r['name']}.m3u8"),
                                                fix_first=True) is None:
@@ -589,6 +623,7 @@ def _pipeline(job: VodJob, ctx: dict):
             cues, [] if whole_file else [(float(a), float(b)) for a, b in clips])
         merged = merge_contiguous_cues(merged)
         sub_playlist = segment_vtt_for_hls(merged, video_segments, output_dir, sub_lang,
+                                           name_tag=job.job_id[:8],
                                            mpegts_base_90k=mpegts_base)
         if not sub_playlist:
             raise JobFailed("Subtitle segmentation produced no playlist.", "SUBTITLES")
@@ -673,9 +708,13 @@ def _move_into(src: str, dest: str) -> None:
 
 
 def retry_upload(job_id: str, cfg: dict, retained_path: str, update: Callable) -> None:
-    """Publish a package kept after a failed upload (runs in a worker thread)."""
-    job = VodJob(job_id, cfg, update)
+    """Publish a package kept after a failed upload (runs in its own thread: it must not wait
+    behind queued encodes while it reports UPLOADING). Returns False when the job is already
+    registered (a double click)."""
     with _jobs_lock:
+        if job_id in _jobs:
+            return False
+        job = VodJob(job_id, cfg, update)
         _jobs[job_id] = job
     job.status = "RUNNING"
     job.stage = "UPLOADING"
@@ -694,13 +733,16 @@ def retry_upload(job_id: str, cfg: dict, retained_path: str, update: Callable) -
             job.persist(status="COMPLETED", stage="DONE", progress_pct=100,
                         completed_at=datetime.utcnow(), retained_path=None)
         except Exception as e:
-            st = "CANCELLED" if job.cancelled else "FAILED"
+            # Cancelled or not, the package is still kept: the job stays retryable.
             job.log(f"Retry upload failed: {e}", "ERROR")
-            job.persist(status=st, error_stage="UPLOADING", completed_at=datetime.utcnow(),
-                        error_message=f"{e}\nThe package is still kept; you can retry again.")
+            job.persist(status="FAILED", error_stage="UPLOADING", completed_at=datetime.utcnow(),
+                        error_message=scrub_secrets(
+                            f"{'Upload cancelled.' if job.cancelled else e}\n"
+                            f"The package is still kept; you can retry again."))
         finally:
             _forget(job)
-    _executor.submit(work)
+    threading.Thread(target=work, name=f"retry-{job_id[:8]}", daemon=True).start()
+    return True
 
 
 # ----------------------------------------------------------------------------
@@ -1022,7 +1064,9 @@ def _transcode_clips(job, input_url, clips, whole_file, rungs, cfg, deint, aspec
 
     import cpu_budget
     errors = []
-    with ThreadPoolExecutor(max_workers=max(1, len(tasks)), thread_name_prefix="clip") as pool:
+    # Never more threads than can hold cores at once (each waits on the budget anyway).
+    workers = max(1, min(len(tasks), budget.budget, 16))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="clip") as pool:
         futures = [pool.submit(run, t) for t in tasks]
         for fut in futures:
             try:
@@ -1085,7 +1129,7 @@ def _loudnorm_analysis(job: VodJob, input_url, clips, whole_file, opts) -> Optio
 
 
 def _merge(job: VodJob, per_rung: Dict[str, List[str]], per_audio: Dict[int, List[str]],
-           clip_dir: str):
+           clip_dir: str, clip_durations: Optional[List[float]] = None):
     s = get_settings()
     merged_video, merged_audio = {}, {}
     items = [("video", k, v) for k, v in per_rung.items()] + \
@@ -1099,8 +1143,13 @@ def _merge(job: VodJob, per_rung: Dict[str, List[str]], per_audio: Dict[int, Lis
             lst = os.path.join(clip_dir, f"concat_{tag}.txt")
             with open(lst, "w") as f:
                 f.write("ffconcat version 1.0\n")
-                for p in paths:
+                for n, p in enumerate(paths):
                     f.write(f"file '{os.path.abspath(p)}'\n")
+                    # AAC works in 1024-sample frames, so each audio clip runs ~21 ms past its
+                    # video; without an outpoint that excess added up at every join and the
+                    # audio drifted later and later. The outpoint ends each clip exactly.
+                    if kind == "audio" and clip_durations and n < len(clip_durations) - 1:
+                        f.write(f"outpoint {clip_durations[n]:.6f}\n")
             result = os.path.join(clip_dir, f"merged_{tag}.mp4")
             job.run_ffmpeg([s.ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-f", "concat",
                             "-safe", "0", "-i", lst, "-c", "copy", "-avoid_negative_ts",
@@ -1114,7 +1163,7 @@ def _merge(job: VodJob, per_rung: Dict[str, List[str]], per_audio: Dict[int, Lis
 # Helpers: packaging
 # ----------------------------------------------------------------------------
 def _ts_segment_cmd(video: str, audio: Optional[str], name: str, output_dir: str,
-                    seg_times: List[float]) -> List[str]:
+                    seg_times: List[float], run_tag: str = "") -> List[str]:
     """Segment a merged rung at EXACT times with -c copy (stock-FFmpeg equivalent of
     AI-Transcoder's -hls_force_times)."""
     s = get_settings()
@@ -1131,15 +1180,20 @@ def _ts_segment_cmd(video: str, audio: Optional[str], name: str, output_dir: str
     cmd += ["-segment_time_delta", "0.05", "-segment_format", "mpegts",
             "-segment_list", os.path.join(output_dir, f"variant_{name}.m3u8"),
             "-segment_list_type", "m3u8", "-segment_start_number", "1",
-            "-break_non_keyframes", "0", os.path.join(output_dir, f"segment_{name}_%05d.ts")]
+            "-break_non_keyframes", "0", os.path.join(output_dir, f"segment_{name}{'_' + run_tag if run_tag else ''}_%05d.ts")]
     return cmd
 
 
-def _fmp4_segment_cmd(video: str, audio: Optional[str], r: dict, segment_length: float) -> List[str]:
+def _fmp4_segment_cmd(video: str, audio: Optional[str], r: dict, segment_length: float,
+                      run_tag: str = "") -> List[str]:
     """AV1 → fragmented MP4 via the HLS muxer, run with cwd=output_dir and bare names (see
     the Windows note in the git history). AV1 cannot be carried in MPEG-TS."""
     s = get_settings()
     name = r["name"]
+    # Segment names carry the job's run tag: a re-publish to the same S3 folder never
+    # overwrites the segments the live playlists still point to (old ones are removed only
+    # after the new master is up).
+    tag = f"_{run_tag}" if run_tag else ""
     ext = "mp4" if str(r.get("av1_segment_ext", "m4s")).lstrip(".").lower() == "mp4" else "m4s"
     seg_dur = r["gop_frames"] / float(r["fps"])
     seg_dur = max(seg_dur, segment_length) if abs(seg_dur - segment_length) > 0.5 else seg_dur
@@ -1150,8 +1204,8 @@ def _fmp4_segment_cmd(video: str, audio: Optional[str], r: dict, segment_length:
         cmd += ["-map", "0:v:0", "-c", "copy", "-an"]
     cmd += ["-f", "hls", "-hls_time", f"{seg_dur:.3f}", "-hls_playlist_type", "vod",
             "-hls_list_size", "0", "-hls_segment_type", "fmp4",
-            "-hls_fmp4_init_filename", f"init_{name}.mp4",
-            "-hls_segment_filename", f"segment_{name}_%05d.{ext}",
+            "-hls_fmp4_init_filename", f"init_{name}{tag}.mp4",
+            "-hls_segment_filename", f"segment_{name}{tag}_%05d.{ext}",
             "-hls_flags", "independent_segments", "-start_number", "1", f"variant_{name}.m3u8"]
     return cmd
 

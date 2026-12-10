@@ -133,6 +133,34 @@ def validate_package(output_dir, master_name: str, expected_renditions: List[str
                                 f"{expected_duration:.3f}s was expected (off by {gap:.3f}s; "
                                 f"tolerance {tolerance:.1f}s)")
 
+    # Every MPEG-TS rendition must split at the same points, or players cannot switch between
+    # them (and ad markers would sit on different boundaries per rendition). A rung whose
+    # frame rate does not divide the segment length evenly is the usual cause.
+    cuts = {}
+    for uri in variants:
+        path = output_dir / uri
+        if not path.is_file():
+            continue
+        lines = _read_lines(path)
+        if any(ln.startswith("#EXT-X-MAP") for ln in lines):
+            continue                                 # fMP4 (AV1) rungs are cut by duration
+        t, starts = 0.0, []
+        for ln in lines:
+            if ln.startswith("#EXTINF:"):
+                try:
+                    starts.append(round(t, 2))
+                    t += float(ln.split(":", 1)[1].split(",", 1)[0])
+                except ValueError:
+                    pass
+        cuts[uri] = starts
+    if len(cuts) > 1:
+        ref_uri, ref = next(iter(cuts.items()))
+        for uri, starts in cuts.items():
+            if len(starts) != len(ref) or any(abs(a - b) > 0.1 for a, b in zip(starts, ref)):
+                problems.append(f"{uri} is split differently from {ref_uri} ({len(starts)} vs "
+                                f"{len(ref)} segments): renditions must share segment boundaries. "
+                                f"Check that every rendition's frame rate fits the segment length.")
+
     if scte35_pid is not None:
         for uri in variants:
             playlist = output_dir / uri
