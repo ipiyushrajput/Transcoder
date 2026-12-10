@@ -67,8 +67,13 @@ def normalize_encoder_framerate(frame_rate) -> Fraction:
         return Fraction(25, 1)
     if rate <= 0:
         return Fraction(25, 1)
+    # A measured rate within 0.01 fps of a broadcast rate IS that rate: RTMP/FLV sources
+    # report e.g. 989/33 (29.9697) for 29.97, which must not become the encoder's rate.
+    f = float(rate)
+    for std in STANDARD_BROADCAST_FPS:
+        if rate != std and abs(f - float(std)) < 0.01:
+            return std
     if rate.denominator > 1001:
-        f = float(rate)
         for std in STANDARD_BROADCAST_FPS:
             if abs(f - float(std)) < 0.05:
                 return std

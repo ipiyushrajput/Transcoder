@@ -173,14 +173,15 @@ def build_live_hls_command(
     for i, v in enumerate(variants):
         codec = v.get("video_codec", "libx264")
         bitrate = int(v.get("video_bitrate") or 2000000)
-        framerate = v.get("framerate", "25")
-        gop = int(v["gop_frames"]) if resolved is not None else int(v.get("gop", 60))
-        ref = int(v.get("reference_frames", 2))
-        profile = v.get("profile", "main")
-        level = v.get("level", "4.1")
-        audio_codec = v.get("audio_codec", "aac")
-        audio_bitrate = v.get("audio_bitrate", 128000)
-        sample_rate = v.get("sample_rate", 48000)
+        framerate = v.get("framerate") or "25"
+        gop = int(v["gop_frames"]) if resolved is not None else int(v.get("gop") or 60)
+        # Rows restored after a restart carry None for values never set: use the defaults.
+        ref = int(v.get("reference_frames") or 2)
+        profile = v.get("profile") or "main"
+        level = v.get("level") or "4.1"
+        audio_codec = v.get("audio_codec") or "aac"
+        audio_bitrate = v.get("audio_bitrate") or 128000
+        sample_rate = v.get("sample_rate") or 48000
         maxrate = int(v.get("maxrate") or 0) or bitrate
         bufsize = int(v.get("bufsize") or 0) or 2 * maxrate
         crf_mode = resolved is not None and (v.get("rate_control") or "cbr").lower() == "crf"
@@ -347,7 +348,12 @@ def resolve_live_params(cfg: dict, source_url: str, log=logging.info) -> dict:
     A probe failure is tolerated when nothing needs it (the old behaviour)."""
     seg = float(cfg.get("segment_length") or 4)
     opts = {k: cfg[k] for k in LIVE_OPTION_KEYS if k in cfg}
+    push_input = str(source_url).lower().startswith(("rtmp://", "rtmps://", "srt://", "udp://", "rtsp://"))
     try:
+        if push_input and not _needs_probe(cfg):
+            # A live push source may accept a single connection: do not spend it on a probe
+            # when every rendition has fixed values.
+            raise media.ResolveError("not probed (fixed ladder on a live push input)")
         probe = media.probe_media(source_url)
         log(f"Source: {media.describe_source(probe)}")
     except media.ResolveError as e:
@@ -669,6 +675,8 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
         pinfo = _live_channels.get(channel_id)
         if not pinfo or pinfo.get("manual_stop"):
             return  # stop_live_channel owns teardown
+        if _shutting_down.is_set():
+            return  # the service is stopping: the row stays RUNNING and the next process resumes it
 
         # ---- loop restart path -------------------------------------------
         if pinfo.get("loop"):
@@ -728,6 +736,27 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
 
         _live_channels.pop(channel_id, None)
         _live_locks.pop(channel_id, None)
+
+
+_shutting_down = threading.Event()
+
+
+def shutdown() -> None:
+    """The process is stopping: end every channel's FFmpeg (so none is orphaned) without
+    recording the channels as stopped or failed. Their rows stay RUNNING, and the next
+    process starts them again under the same ids (TRANSCODER_RESUME_LIVE)."""
+    _shutting_down.set()
+    for pinfo in list(_live_channels.values()):
+        proc = pinfo.get("process")
+        try:
+            if proc and proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+        try:
+            _stop_watchers(pinfo)       # last segments and playlists still reach S3
+        except Exception:
+            pass
 
 
 def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:

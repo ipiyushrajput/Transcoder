@@ -26,3 +26,14 @@ loglevel = "info"
 # Builds the app (and its job registry) in the master before forking the single worker
 # would duplicate threads; load it in the worker instead.
 preload_app = False
+
+
+def worker_exit(server, worker):
+    """Stopping (deploy or restart): live channels stay RUNNING in the database and are resumed
+    by the next process; running VOD jobs are recorded as interrupted and queued ones stay
+    queued, instead of failing with FFmpeg errors."""
+    for module in ("live_transcoder", "vod_transcoder"):
+        try:
+            __import__(module).shutdown()
+        except Exception:
+            pass

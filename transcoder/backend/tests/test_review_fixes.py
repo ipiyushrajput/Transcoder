@@ -311,3 +311,13 @@ def test_live_update_respects_the_channel_cap_and_marks_failed_restarts(api, mon
     assert api.post("/api/live/update", json=body).status_code == 500
     job = api.get("/api/jobs/eeeeeeee-upd").get_json()
     assert job["status"] == "FAILED" and "no input" in job["error_message"]
+
+
+def test_live_command_builds_from_a_row_restored_after_restart():
+    """A rung restored from the database has None for values never set (QA: resume crashed)."""
+    from live_transcoder import build_live_hls_command
+    rung = {"width": 640, "height": 360, "video_codec": "libx264", "video_bitrate": 600000,
+            "framerate": None, "gop": None, "reference_frames": None, "profile": None,
+            "level": None, "audio_codec": None, "audio_bitrate": None, "sample_rate": None}
+    cmd = build_live_hls_command("in.mp4", "/tmp/out", [rung], 2, "live")
+    assert "-x264-params:v:0" in cmd

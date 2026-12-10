@@ -20,6 +20,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -287,8 +288,31 @@ _build_playback_url = build_playback_url
 # ----------------------------------------------------------------------------
 # Worker
 # ----------------------------------------------------------------------------
+_shutting_down = threading.Event()
+INTERRUPTED_MSG = "Interrupted: the transcoder service restarted while this job was running."
+
+
+def shutdown(wait_s: float = 20.0) -> None:
+    """The process is stopping (deploy, restart). As AI-Transcoder does: running jobs are
+    stopped and recorded as FAILED / INTERRUPTED, queued jobs are left PENDING (the next
+    process queues them again). Called from gunicorn's worker_exit hook."""
+    _shutting_down.set()
+    with _jobs_lock:
+        running = [j for j in _jobs.values() if j.status == "RUNNING"]
+    for j in running:
+        j.cancel_event.set()                # stops FFmpeg; the worker records the interruption
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        with _jobs_lock:
+            if not any(j.status == "RUNNING" for j in _jobs.values()):
+                break
+        time.sleep(0.2)
+
+
 def _run_job(job: VodJob) -> None:
     s = get_settings()
+    if _shutting_down.is_set():
+        return              # stays PENDING in the database; the next process re-queues it
     if job.cancelled:
         job.status = "CANCELLED"
         job.persist(status="CANCELLED", completed_at=datetime.utcnow())
@@ -338,6 +362,8 @@ def _run_job(job: VodJob) -> None:
         if ctx.get("tmp_dir"):
             shutil.rmtree(ctx["tmp_dir"], ignore_errors=True)
 
+    if _shutting_down.is_set() and status != "COMPLETED":
+        status, error, error_stage, retained = "FAILED", INTERRUPTED_MSG, "INTERRUPTED", None
     if status == "FAILED":
         error = scrub_secrets(error)[-8000:]
         job.log(f"FAILED at {error_stage}: {error}", "ERROR")
@@ -346,7 +372,8 @@ def _run_job(job: VodJob) -> None:
     fields = {"status": status, "completed_at": datetime.utcnow(),
               "progress_pct": 100 if status == "COMPLETED" else int(job.progress)}
     if status == "COMPLETED":
-        fields["stage"] = "DONE"
+        # A job re-queued after a restart may carry an earlier attempt's error: clear it.
+        fields.update(stage="DONE", error_message=None, error_stage=None)
     if status == "FAILED":
         fields.update(error_message=error, error_stage=error_stage, retained_path=retained)
     job.persist(**fields)

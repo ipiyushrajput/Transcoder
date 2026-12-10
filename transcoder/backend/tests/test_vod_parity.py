@@ -37,7 +37,7 @@ def test_clip_cut_args_are_frame_exact():
 
 
 @pytest.mark.parametrize("raw,expected", [
-    ("2997002997/100000000", NTSC), ("359640/12000", Fraction(2997, 100)), ("25/1", Fraction(25)), ("24000/1001", Fraction(24000, 1001)),
+    ("2997002997/100000000", NTSC), ("359640/12000", NTSC), ("989/33", NTSC), ("2997/100", NTSC), ("12/1", Fraction(12)), ("25/1", Fraction(25)), ("24000/1001", Fraction(24000, 1001)),
     ("0/0", Fraction(25)), ("abc", Fraction(25)),
 ])
 def test_encoder_framerate_normalisation(raw, expected):
