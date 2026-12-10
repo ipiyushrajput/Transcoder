@@ -201,6 +201,40 @@ nobody is let in. `TRANSCODER_ENV=local` skips the check; `AUTH_REQUIRED` overri
 | `sudo systemctl restart transcoder-backend` while it runs | The channel is back as "In progress" under the same id; one FFmpeg for it (`pgrep -a ffmpeg`) |
 | Try an input of `http://169.254.169.254/` | Refused: "this address is not allowed" |
 
+## 6a. PRD go-live checklist
+
+Infra and accounts:
+- [ ] stg / prd host names confirmed (`TRANSCODER_PUBLIC_ORIGIN` only if they differ from `config.py`).
+- [ ] ALB rule `/transcoder`, `/transcoder/*` → :8090; health check `/transcoder/healthz`, **60 s** interval.
+- [ ] Instance egress: private ranges blocked except RDS and the S3 endpoint; **IMDSv2 required**
+      (hop limit 1). FFmpeg follows HTTP redirects on its own, so this is the SSRF backstop.
+- [ ] Outbound HTTPS to `tvplus-self-serve-<env>.samsungcloud.tv` (login check), or
+      `SELFSERVE_BASE_URL` set to an internal portal URL.
+- [ ] RDS: automated backups on; application user without DDL beyond the schema; password from
+      Secrets Manager. The old DB password in git history is rotated.
+- [ ] S3: bucket policy for the instance role; a lifecycle rule for output that should expire;
+      CloudFront in front if playback is public.
+- [ ] Instance sized for `MAX_VOD_JOBS` + `MAX_LIVE_CHANNELS` (live is not counted in `CPU_BUDGET`).
+
+Configuration (`backend/.env`):
+- [ ] `TRANSCODER_ENV=prd`, `DB_*`, `S3_BUCKET`, `S3_PREFIX=prd`, `CLOUDFRONT_DOMAIN`.
+- [ ] `ALERT_WEBHOOK_URL` set (failed VOD jobs are posted there).
+- [ ] Defaults kept unless there is a reason: `LOG_RETENTION_DAYS=14`, `RETAINED_PACKAGE_HOURS=72`,
+      `JOB_LOG_MAX_MB=20`, `HEALTH_INTERVAL_S=3600`, `SELFSERVE_AUTH_MAX_CACHE_S=14400`.
+- [ ] `python -m config check` prints no problem.
+
+Verification on stg with real services (as section 6, plus):
+- [ ] Sign in to Self Serve, open `/transcoder/`: Jobs opens; a private window is redirected to sign in.
+- [ ] One VOD job to S3 plays through CloudFront; ESAM markers present; nothing left under
+      `/var/lib/transcoder/work` or `retained`.
+- [ ] One live channel to the real MediaPackage channel plays from the MediaPackage endpoint.
+- [ ] `sudo systemctl restart transcoder-backend` with a channel and a VOD job running: the channel
+      resumes; the VOD job shows *interrupted*.
+- [ ] `npm audit` / `pip-audit` reviewed.
+
+Rollback: `git checkout <previous tag>` in the checkout, `sudo deploy/install.sh` (keeps `.env`);
+migrations are additive, so the previous build runs on the newer schema.
+
 ## 7. Removing
 
 ```bash
