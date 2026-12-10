@@ -102,6 +102,9 @@ export const api = {
   av1Encoders: () => request<Av1Info>('/av1-encoders'),
   listJobs: (query: { page?: number; per_page?: number; type?: string; status?: string }) =>
     request<JobsPage>('/jobs', { query }),
+  jobsSummary: () =>
+    request<{ by_status: Record<string, number>; vod_running: number; vod_queued: number; live_running: number }>(
+      '/jobs/summary'),
   getJob: (jobId: string) => request<JobDetail>(`/jobs/${encodeURIComponent(jobId)}`),
   getJobLogs: (jobId: string, tail = 300, type: 'job' | 'ffmpeg' | 'error' = 'job') =>
     request<{ job_id: string; logs: string }>(`/jobs/${encodeURIComponent(jobId)}/logs`, { query: { tail, type } }),

@@ -7,8 +7,11 @@
   /transcoder/healthz instead, which nginx answers without touching the backend.
 - GET /api/metrics — Prometheus text format. nginx/ALB restrict it to the monitoring net.
 """
+import logging
 import subprocess
+import threading
 import time
+from datetime import datetime, timezone
 
 from flask import Blueprint, Response, jsonify
 from sqlalchemy import text
@@ -88,11 +91,16 @@ def _running() -> dict:
     }
 
 
-@health_bp.route("/health", methods=["GET"])
-def health():
-    s = get_settings()
-    from av1_utils import available_av1_encoders
+# The full check (two subprocesses, database queries, disk) runs at most once per
+# HEALTH_INTERVAL_S (an hour): every page load reads the cached result, so the UI's health dot
+# costs nothing. A failure a job runs into (FFmpeg missing, database error) is recorded at once
+# with mark_degraded() and shows until the next full check.
+_cache = {"key": None, "at": 0.0, "checks": None}
+_cache_lock = threading.Lock()
 
+
+def _compute_checks(s) -> dict:
+    from av1_utils import available_av1_encoders
     av1 = available_av1_encoders()
     checks = {
         "database": _database(),
@@ -105,16 +113,77 @@ def health():
     }
     if checks["database"]["ok"] is False:
         checks["schema"] = {"ok": False, "detail": "Database unavailable."}
+    return checks
+
+
+def cached_checks(force: bool = False) -> tuple:
+    """(checks, checked_at): recomputed when older than HEALTH_INTERVAL_S."""
+    s = get_settings()
+    now = time.time()
+    with _cache_lock:
+        fresh = (_cache["checks"] is not None and _cache["key"] is s
+                 and now - _cache["at"] < max(1, s.health_interval_s))
+        if fresh and not force:
+            return _cache["checks"], _cache["at"]
+    checks = _compute_checks(s)
+    with _cache_lock:
+        _cache.update(key=s, at=now, checks=checks)
+    return checks, now
+
+
+def mark_degraded(name: str, detail: str) -> None:
+    """Record a failure seen outside the hourly check, so the health dot turns red now."""
+    with _cache_lock:
+        if _cache["checks"] is not None:
+            _cache["checks"] = {**_cache["checks"], name: {"ok": False, "detail": detail}}
+
+
+def clear_cache() -> None:
+    with _cache_lock:
+        _cache.update(key=None, at=0.0, checks=None)
+
+
+_refresher = None
+
+
+def start_health_refresher(settings) -> None:
+    """Run the full check at startup and then every HEALTH_INTERVAL_S, in the background."""
+    global _refresher
+    if _refresher is not None or settings.health_interval_s <= 0:
+        return
+
+    def loop():
+        while True:
+            try:
+                cached_checks(force=True)
+            except Exception as e:
+                logging.warning(f"Health check failed: {e}")
+            time.sleep(settings.health_interval_s)
+
+    _refresher = threading.Thread(target=loop, name="health", daemon=True)
+    _refresher.start()
+
+
+@health_bp.route("/health", methods=["GET"])
+def health():
+    s = get_settings()
+    checks, checked_at = cached_checks()
     degraded = [name for name, c in checks.items() if not c.get("ok", True)]
-    return jsonify({
+    resp = jsonify({
         "status": "ok" if not degraded else "degraded",
         "service": "transcoder-api",
         "env": s.env,
+        "checked_at": datetime.fromtimestamp(checked_at, timezone.utc).isoformat(),
         "degraded": degraded,
         "checks": checks,
         "running": _running(),
         "limits": {"max_vod_jobs": s.max_vod_jobs, "max_live_channels": s.max_live_channels},
-    }), 200
+        # What the forms may offer in this environment.
+        "ui": {"vod_destinations": list(s.allowed_vod_destinations),
+               "live_destinations": list(s.allowed_live_destinations)},
+    })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, 200
 
 
 @health_bp.route("/metrics", methods=["GET"])

@@ -82,4 +82,5 @@ jobs:
               -e 's|${TRANSCODER_WEBROOT}|/opt/transcoder/www|g' \
               transcoder/frontend/nginx/transcoder-locations.conf.template | sudo tee /etc/nginx/snippets/transcoder.conf >/dev/null
           sudo cp deploy/transcoder-frontend.nginx.conf /etc/nginx/conf.d/transcoder.conf
+          sudo cp deploy/transcoder-http.nginx.conf /etc/nginx/conf.d/transcoder-http.conf
           sudo nginx -t

@@ -4,7 +4,7 @@
  * job. ?clone=<job_id> seeds a new channel instead. Saving goes straight to Jobs.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { EncodeOptions, LiveInputForm, LiveOutputForm, SourceInfo, Variant } from '../api/types'
 import { EncodingOptions } from '../components/EncodingOptions'
@@ -16,6 +16,7 @@ import { InlineAlert, SegmentedControl, Spinner } from '../components/ui'
 import { CheckboxField, FieldGrid, NumberInput, SelectInput, SubSection, TextInput } from '../components/ui/forms'
 import { IconLive, IconRefresh } from '../components/ui/icons'
 import { shortId } from '../lib/format'
+import { useAllowedDestinations, useKeepDestinationAllowed } from '../lib/destinations'
 import { guardUnsaved, leaveForJobs, readParam } from '../lib/nav'
 import { sourceInfoFromProbe } from '../lib/variant'
 import {
@@ -28,6 +29,8 @@ import {
   LIVE_INPUT_TYPES,
   LIVE_PRESETS,
 } from '../lib/prefill'
+
+const DEST_LABEL: Record<string, string> = { LOCAL: 'Server directory', S3: 'Amazon S3', MEDIAPACKAGE: 'MediaPackage' }
 
 type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length', string>>
 
@@ -133,6 +136,10 @@ export function LivePage() {
     }
   }
 
+  const allowedDest = useAllowedDestinations('live')
+  const setDest = useCallback((d: string) => setOutput((o) => ({ ...o, output_destination: d })), [])
+  useKeepDestinationAllowed(allowedDest, output.output_destination, setDest)
+  const destOptions = allowedDest.map((d) => ({ value: d, label: DEST_LABEL[d] ?? d }))
   const isHls = output.output_type === 'HLS'
   const dest = output.output_destination
   const continuous = ['RTMP', 'SRT'].includes(input.input_type)
@@ -236,11 +243,7 @@ export function LivePage() {
                 <SegmentedControl
                   ariaLabel="Destination"
                   value={dest}
-                  options={[
-                    { value: 'LOCAL', label: 'Server directory' },
-                    { value: 'S3', label: 'Amazon S3' },
-                    { value: 'MEDIAPACKAGE', label: 'MediaPackage' },
-                  ]}
+                  options={destOptions}
                   onChange={(v) => setOutput({ ...output, output_destination: v })}
                 />
               </div>

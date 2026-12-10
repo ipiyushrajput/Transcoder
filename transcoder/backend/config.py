@@ -93,6 +93,13 @@ def _float(name: str, default: float) -> float:
         raise ValueError(f"{name}={raw!r} is not a number.")
 
 
+def _list(name: str, default: Tuple[str, ...]) -> Tuple[str, ...]:
+    raw = _str(name)
+    if not raw:
+        return default
+    return tuple(x.strip().upper() for x in raw.split(",") if x.strip())
+
+
 def _bool(name: str, default: bool) -> bool:
     raw = _str(name).lower()
     if not raw:
@@ -183,6 +190,16 @@ class Settings:
     alert_webhook_url: str       # receives a JSON POST for every FAILED VOD job
     retained_dir: Path           # packages kept after a failed upload, for "Retry upload"
 
+    # PRD readiness: what may stay on the server, and for how long.
+    allowed_vod_destinations: Tuple[str, ...]   # LOCAL only for TRANSCODER_ENV=local
+    allowed_live_destinations: Tuple[str, ...]
+    retained_package_hours: int   # a package kept after a failed upload is deleted after this
+    job_log_max_mb: int           # cap on one VOD job's ffmpeg.log
+    housekeeping_interval_s: int  # how often logs / kept packages / orphan work dirs are pruned
+    health_interval_s: int        # how often the full health check runs (cached between runs)
+    esam_xml_max_kb: int          # largest SCC / MCC XML accepted (each)
+    max_request_mb: int           # largest API request body
+
     # Self Serve login (auth.py). Every environment but local requires one.
     login_required: bool
     selfserve_base_url: str      # the portal; default: this environment's public origin
@@ -193,6 +210,7 @@ class Settings:
     selfserve_timeout_s: float
     selfserve_auth_refused_cache_s: int
     selfserve_auth_fallback_s: int
+    selfserve_auth_max_cache_s: int   # re-ask the portal about a valid token at most this often
 
     @property
     def environment(self) -> Environment:
@@ -325,7 +343,7 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         max_live_channels=_int("MAX_LIVE_CHANNELS", 10),
         resume_live=_bool("TRANSCODER_RESUME_LIVE", True),
         min_free_disk_gb=_int("MIN_FREE_DISK_GB", 5),
-        log_retention_days=_int("LOG_RETENTION_DAYS", 30),
+        log_retention_days=_int("LOG_RETENTION_DAYS", 14),
         auto_migrate=_bool("DB_AUTO_MIGRATE", local),
         s3_bucket=_str("S3_BUCKET"),
         s3_prefix=_str("S3_PREFIX").strip("/"),
@@ -345,6 +363,16 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         s3_upload_threads=max(1, min(64, _int("S3_UPLOAD_THREADS", 16))),
         alert_webhook_url=_str("ALERT_WEBHOOK_URL"),
         retained_dir=_path("TRANSCODER_RETAINED_DIR", data_dir / "retained"),
+        allowed_vod_destinations=_list("ALLOWED_VOD_DESTINATIONS",
+                                       ("LOCAL", "S3") if local else ("S3",)),
+        allowed_live_destinations=_list("ALLOWED_LIVE_DESTINATIONS",
+                                        ("LOCAL", "S3", "MEDIAPACKAGE") if local else ("S3", "MEDIAPACKAGE")),
+        retained_package_hours=_int("RETAINED_PACKAGE_HOURS", 72),
+        job_log_max_mb=_int("JOB_LOG_MAX_MB", 20),
+        housekeeping_interval_s=_int("HOUSEKEEPING_INTERVAL_S", 3600),
+        health_interval_s=_int("HEALTH_INTERVAL_S", 3600),
+        esam_xml_max_kb=_int("ESAM_XML_MAX_KB", 512),
+        max_request_mb=_int("MAX_REQUEST_MB", 2),
         login_required=_bool("AUTH_REQUIRED", not local),
         selfserve_base_url=_str("SELFSERVE_BASE_URL").rstrip("/"),
         selfserve_verify_path=_str("SELFSERVE_VERIFY_PATH", "/selfserve/v1/auth/isAuthenticated"),
@@ -354,6 +382,7 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         selfserve_timeout_s=_float("SELFSERVE_TIMEOUT_S", 10.0),
         selfserve_auth_refused_cache_s=_int("SELFSERVE_AUTH_REFUSED_CACHE_S", 60),
         selfserve_auth_fallback_s=_int("SELFSERVE_AUTH_FALLBACK_S", 14400),
+        selfserve_auth_max_cache_s=_int("SELFSERVE_AUTH_MAX_CACHE_S", 14400),
     )
 
 

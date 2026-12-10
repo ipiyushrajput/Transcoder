@@ -60,19 +60,11 @@ export function JobsPage() {
     queryKey: ['jobs', { page, type, status }],
     queryFn: () => api.listJobs({ page, per_page: PER_PAGE, type, status }),
     refetchInterval: HOUR,
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: false,
   })
   const health = useQuery({ queryKey: ['health'], queryFn: api.health, refetchInterval: HOUR })
-  const completed = useQuery({
-    queryKey: ['jobs', 'count', 'COMPLETED'],
-    queryFn: () => api.listJobs({ status: 'COMPLETED', per_page: 1 }),
-    refetchInterval: HOUR,
-  })
-  const failed = useQuery({
-    queryKey: ['jobs', 'count', 'FAILED'],
-    queryFn: () => api.listJobs({ status: 'FAILED', per_page: 1 }),
-    refetchInterval: HOUR,
-  })
+  // One small call for the tiles (counts by status, what is running now).
+  const summary = useQuery({ queryKey: ['jobs', 'summary'], queryFn: api.jobsSummary, refetchInterval: HOUR })
 
   // A job just started from VOD or Live: highlight its row for a moment.
   const [fresh, setFresh] = useState<string | null>(() => readParam(window.location.search, 'new'))
@@ -117,7 +109,7 @@ export function JobsPage() {
 
   const total = jobs.data?.total ?? 0
   const pages = Math.max(1, Math.ceil(total / PER_PAGE))
-  const running = health.data?.running
+  const running = summary.data
 
   const pagination = total > PER_PAGE && (
     <Pagination
@@ -149,8 +141,8 @@ export function JobsPage() {
               : undefined} />
           <MetricTile label="Live on air" tone="clean" value={running?.live_running ?? ''}
             note={health.data ? `of ${health.data.limits.max_live_channels} allowed` : undefined} />
-          <MetricTile label="Completed" value={completed.data?.total ?? ''} />
-          <MetricTile label="Failed" tone={(failed.data?.total ?? 0) > 0 ? 'pink' : 'default'} value={failed.data?.total ?? ''} />
+          <MetricTile label="Completed" value={summary.data ? summary.data.by_status.COMPLETED ?? 0 : ''} />
+          <MetricTile label="Failed" tone={(summary.data?.by_status.FAILED ?? 0) > 0 ? 'pink' : 'default'} value={summary.data ? summary.data.by_status.FAILED ?? 0 : ''} />
         </MetricRow>
 
         <Card>
@@ -550,7 +542,7 @@ function LogsModal({ job, jobs, onClose }: { job: Job | null; jobs: Job[]; onClo
     queryKey: ['logs', job?.job_id, kind],
     queryFn: () => api.getJobLogs(job!.job_id, lines, kind),
     enabled: !!job,
-    refetchInterval: running ? 10_000 : false,
+    refetchInterval: running ? 30_000 : false,  // paused while the tab is hidden
     refetchOnMount: 'always',
   })
   const bottom = useRef<HTMLSpanElement>(null)
@@ -581,7 +573,7 @@ function LogsModal({ job, jobs, onClose }: { job: Job | null; jobs: Job[]; onClo
           </button>
         </div>
       }
-      footer={<p className="mr-auto text-micro text-ink-muted">{running ? 'Refreshing every 10 s' : `Last ${lines} lines`}</p>}
+      footer={<p className="mr-auto text-micro text-ink-muted">{running ? 'Refreshing every 30 s' : `Last ${lines} lines`}</p>}
       onClose={onClose}
     >
       {logs.isLoading ? (

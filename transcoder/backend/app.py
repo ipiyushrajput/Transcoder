@@ -24,6 +24,9 @@ def create_app(settings=None, init_database: bool = True) -> Flask:
     # request.remote_addr and generated URLs reflect the browser, not nginx.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
     app.config["TRANSCODER_SETTINGS"] = s
+    # Bodies above MAX_REQUEST_MB are refused (413) before they are read: a job request is a
+    # few KB, ESAM XML included.
+    app.config["MAX_CONTENT_LENGTH"] = max(1, s.max_request_mb) * 1024 * 1024
 
     # The browser normally reaches the API on the same origin through nginx, so CORS only
     # matters for the Vite dev server and for direct calls. Never "*".
@@ -52,6 +55,8 @@ def create_app(settings=None, init_database: bool = True) -> Flask:
         # first request. See lifecycle.py.
         from lifecycle import on_startup
         on_startup(s)
+        from routes.health_routes import start_health_refresher
+        start_health_refresher(s)
 
     @app.route("/health", methods=["GET"])
     def liveness():

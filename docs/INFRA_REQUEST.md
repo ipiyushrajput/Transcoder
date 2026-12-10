@@ -106,7 +106,7 @@ ownership layer that is planned as a later phase.
 | Listener | HTTPS 443, ACM certificate for the environment's host name, HTTP → HTTPS redirect |
 | Target group | The Transcoder instance on port **8090** (HTTP) |
 | Listener rule | Path patterns **`/transcoder`** and **`/transcoder/*`** → the Transcoder target group (both, so `/transcoder` without the slash reaches nginx and is redirected instead of hitting the default rule's 404) |
-| Health check | `GET /transcoder/healthz` → `200`, interval 30 s, healthy 2 / unhealthy 3. **Not** `/transcoder/health` — that one queries the database on every probe |
+| Health check | `GET /transcoder/healthz` → `200`, interval **60 s**, healthy 2 / unhealthy 3 (answered by nginx alone; the backend runs its own full check hourly). **Not** `/transcoder/health` — that one queries the database on every probe |
 | Idle timeout | Default **60 s** is enough (no WebSockets; every API call returns quickly — encodes run in the background) |
 | Stickiness | Not needed (one instance) |
 | Access | Behind the Self Serve portal login (checked by nginx on the instance). A WAF/IP allowlist is optional extra protection |

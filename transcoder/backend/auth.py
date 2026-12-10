@@ -14,8 +14,8 @@ backend directly, so neither path is open. With `TRANSCODER_ENV=local` nothing i
 
 The portal is asked as rarely as the login allows:
 
-- once per token: the answer is kept until the token's own `exp`, so a signed-in user's
-  clicks never reach the portal;
+- once per token per 4 hours (SELFSERVE_AUTH_MAX_CACHE_S), or until the token's own `exp`
+  if sooner, so a signed-in user's clicks never reach the portal;
 - requests that arrive together for an unknown token share one call;
 - a token whose `exp` has passed is refused without a call;
 - a refusal is kept for a minute, so a stale cookie cannot hammer the portal;
@@ -132,6 +132,11 @@ def _remember(key: str, verdict: Verdict, token: str) -> None:
     if verdict.allowed:
         exp = token_expiry(token)
         lifetime = (exp - now) if exp is not None else float(s.selfserve_auth_fallback_s)
+        # Portal tokens can be valid for a year or more: ask again at most every
+        # SELFSERVE_AUTH_MAX_CACHE_S (4 h), so a disabled user is shut out within that time
+        # while each signed-in user costs the portal one call per 4 hours at most.
+        if s.selfserve_auth_max_cache_s > 0:
+            lifetime = min(lifetime, float(s.selfserve_auth_max_cache_s))
     elif verdict.status == REFUSED:
         lifetime = float(s.selfserve_auth_refused_cache_s)
     else:

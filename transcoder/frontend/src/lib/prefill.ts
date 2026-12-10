@@ -30,7 +30,8 @@ export const VOD_DEFAULT_INPUT: VodInputForm = {
 
 export const VOD_DEFAULT_OUTPUT: VodOutputForm = {
   output_type: 'HLS',
-  output_destination: 'LOCAL',
+  // S3 is allowed in every environment; the server directory only on a developer's machine.
+  output_destination: 'S3',
   s3_bucket: '',
   s3_path: '',
   s3_cloudfront_domain: '',
@@ -54,7 +55,7 @@ export const LIVE_DEFAULT_INPUT: LiveInputForm = {
 
 export const LIVE_DEFAULT_OUTPUT: LiveOutputForm = {
   output_type: 'HLS',
-  output_destination: 'LOCAL',
+  output_destination: 'S3',
   s3_bucket: '',
   s3_path: '',
   s3_cloudfront_domain: '',

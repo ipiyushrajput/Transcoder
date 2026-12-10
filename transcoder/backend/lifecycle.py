@@ -38,6 +38,19 @@ def cleanup_work_dir(settings) -> int:
     return removed
 
 
+def _newest_mtime(path) -> float:
+    """The latest modification time of a directory or anything inside it."""
+    import os
+    newest = os.stat(path).st_mtime
+    for root, dirs, files in os.walk(path):
+        for name in files + dirs:
+            try:
+                newest = max(newest, os.lstat(os.path.join(root, name)).st_mtime)
+            except OSError:
+                pass
+    return newest
+
+
 def prune_logs(settings) -> int:
     root = settings.log_dir
     if not root.exists() or settings.log_retention_days <= 0:
@@ -56,7 +69,7 @@ def prune_logs(settings) -> int:
     if vod_logs.is_dir():
         for d in vod_logs.iterdir():
             try:
-                if d.is_dir() and d.stat().st_mtime < cutoff:
+                if d.is_dir() and _newest_mtime(d) < cutoff:
                     shutil.rmtree(d, ignore_errors=True)
                     removed += 1
             except OSError:
@@ -174,7 +187,10 @@ def reconcile_jobs(settings, session_factory, start_live=None) -> dict:
             job.process_pid = None
             if job.type == "VOD" and job.status == "PENDING" and job.config_json:
                 try:
-                    to_requeue.append(json.loads(job.config_json))
+                    cfg = json.loads(job.config_json)
+                    cfg.setdefault("esam_scc_xml", job.esam_scc_xml or "")
+                    cfg.setdefault("esam_mcc_xml", job.esam_mcc_xml or "")
+                    to_requeue.append(cfg)
                     job.stage = "QUEUED"
                     job.progress_pct = 0
                     continue
@@ -229,6 +245,114 @@ def reconcile_jobs(settings, session_factory, start_live=None) -> dict:
     return counts
 
 
+def prune_retained(settings, session_factory=None) -> int:
+    """Delete packages kept after a failed upload once RETAINED_PACKAGE_HOURS have passed, and
+    forget them on their jobs (the Retry upload action disappears)."""
+    root = settings.retained_dir
+    removed = []
+    if root.exists() and settings.retained_package_hours > 0:
+        cutoff = time.time() - settings.retained_package_hours * 3600
+        for d in root.iterdir():
+            try:
+                if d.is_dir() and _newest_mtime(d) < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+                    removed.append(str(d))
+            except OSError:
+                pass
+    if session_factory is not None:
+        from database import Job
+        db = session_factory()
+        try:
+            import os
+            stale = db.query(Job).filter(Job.retained_path.isnot(None)).all()
+            for job in stale:
+                if job.retained_path in removed or not os.path.isdir(job.retained_path):
+                    job.retained_path = None
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            logging.warning(f"Housekeeping: could not clear kept-package paths: {e}")
+        finally:
+            db.close()
+    if removed:
+        logging.info(f"Housekeeping: deleted {len(removed)} kept package(s) older than "
+                     f"{settings.retained_package_hours} h")
+    return len(removed)
+
+
+def prune_orphan_work(settings, active_prefixes, min_age_s: int = 6 * 3600) -> int:
+    """Delete vod_*/live_* work directories that no running job owns and that nothing has
+    written to for `min_age_s` (a crash between startup cleanups)."""
+    root = settings.work_dir
+    if not root.exists():
+        return 0
+    removed = 0
+    cutoff = time.time() - min_age_s
+    for child in root.iterdir():
+        if not (child.is_dir() and child.name.startswith(("vod_", "live_"))):
+            continue
+        prefix = child.name.split("_", 2)[1] if child.name.count("_") >= 1 else ""
+        if prefix in active_prefixes:
+            continue
+        try:
+            if _newest_mtime(child) < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
+    if removed:
+        logging.info(f"Housekeeping: removed {removed} orphaned work director{'y' if removed == 1 else 'ies'}")
+    return removed
+
+
+def _active_prefixes() -> set:
+    out = set()
+    try:
+        from vod_transcoder import list_active_vod_jobs
+        out |= {j["job_id"][:8] for j in list_active_vod_jobs()}
+    except Exception:
+        pass
+    try:
+        from live_transcoder import _live_channels
+        out |= {cid[:8] for cid in list(_live_channels)}
+    except Exception:
+        pass
+    return out
+
+
+def housekeep(settings, session_factory=None) -> dict:
+    """One pass: old logs, expired kept packages, orphan work directories."""
+    counts = {}
+    for name, step in (("logs", lambda: prune_logs(settings)),
+                       ("retained", lambda: prune_retained(settings, session_factory)),
+                       ("work", lambda: prune_orphan_work(settings, _active_prefixes()))):
+        try:
+            counts[name] = step()
+        except Exception as e:
+            logging.warning(f"Housekeeping: {name} skipped: {e}")
+    return counts
+
+
+_housekeeper = None
+
+
+def start_housekeeping(settings) -> None:
+    """Run housekeep() every HOUSEKEEPING_INTERVAL_S in a daemon thread (once per process)."""
+    import threading
+    global _housekeeper
+    if _housekeeper is not None or settings.housekeeping_interval_s <= 0:
+        return
+
+    def loop():
+        import database
+        while True:
+            time.sleep(settings.housekeeping_interval_s)
+            housekeep(settings, database.SessionLocal)
+
+    _housekeeper = threading.Thread(target=loop, name="housekeeping", daemon=True)
+    _housekeeper.start()
+
+
 def on_startup(settings) -> None:
     """Run once per process, after the database is up."""
     import database
@@ -242,3 +366,8 @@ def on_startup(settings) -> None:
             reconcile_jobs(settings, database.SessionLocal)
         except Exception:
             logging.exception("Startup reconcile failed")
+    try:
+        prune_retained(settings, database.SessionLocal)
+    except Exception as e:
+        logging.warning(f"Startup: prune_retained skipped: {e}")
+    start_housekeeping(settings)

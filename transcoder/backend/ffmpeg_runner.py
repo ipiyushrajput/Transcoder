@@ -28,6 +28,10 @@ from typing import Callable, List, Optional
 from config import get_settings
 
 OUTPUT_TAIL_LINES = 5000
+# FFmpeg rewrites its progress line several times a second. The job log keeps one every
+# PROGRESS_LOG_EVERY_S, and stops growing at JOB_LOG_MAX_MB (the last lines of a command are
+# still written when it ends), so a long encode cannot fill the disk with progress lines.
+PROGRESS_LOG_EVERY_S = 30.0
 _TIME_RE = re.compile(r"time=\s*(-?\d+):(\d+):(\d+(?:\.\d+)?)")
 
 
@@ -155,6 +159,12 @@ def run(cmd: List[str], *, label: str, ffmpeg_log: Optional[str] = None,
     except FileNotFoundError as e:
         if log_f:
             log_f.close()
+        try:
+            from routes.health_routes import mark_degraded
+            mark_degraded("ffmpeg" if "probe" not in str(cmd[0]) else "ffprobe",
+                          f"{cmd[0]} was not found when a job ran.")
+        except Exception:
+            pass
         raise FFmpegError(f"{label}: executable not found ({cmd[0]})") from e
     if on_start:
         on_start(proc)
@@ -163,15 +173,32 @@ def run(cmd: List[str], *, label: str, ffmpeg_log: Optional[str] = None,
     state = {"position": -1.0, "advanced_at": time.monotonic()}
     lock = threading.Lock()
 
+    log_cap = max(1, int(get_settings().job_log_max_mb)) * 1024 * 1024
+    log_state = {"last_progress": 0.0, "truncated": False}
+
+    def write_log(line: str, progress: bool) -> None:
+        if not log_f or log_state["truncated"]:
+            return
+        now = time.monotonic()
+        if progress:
+            if now - log_state["last_progress"] < PROGRESS_LOG_EVERY_S:
+                return
+            log_state["last_progress"] = now
+        try:
+            if log_f.tell() + len(line) > log_cap:
+                log_state["truncated"] = True
+                log_f.write(f"### log limit of {log_cap // 1048576} MB reached; output omitted "
+                            f"until this command ends (JOB_LOG_MAX_MB)\n")
+                return
+            log_f.write(line)
+        except Exception:
+            pass
+
     def reader():
         for line in proc.stdout:
             buffer.append(line)
-            if log_f:
-                try:
-                    log_f.write(line)
-                except Exception:
-                    pass
             pos = parse_progress_seconds(line)
+            write_log(line, progress=pos is not None)
             if pos is not None:
                 with lock:
                     if pos > state["position"]:
@@ -219,6 +246,8 @@ def run(cmd: List[str], *, label: str, ffmpeg_log: Optional[str] = None,
     finally:
         if log_f:
             try:
+                if log_state["truncated"]:
+                    log_f.write("### last lines:\n" + "".join(list(buffer)[-40:]))
                 log_f.write(f"### {label}: {describe_exit(proc.returncode)}\n")
                 log_f.close()
             except Exception:

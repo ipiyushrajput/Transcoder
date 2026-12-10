@@ -204,6 +204,10 @@ sed -e "s|/opt/transcoder|${PREFIX}|g" -e "s|/var/lib/transcoder|${DATA_DIR}|g" 
 chmod 644 "$UNIT"
 sed -e "s|/var/lib/transcoder|${DATA_DIR}|g" "$REPO_ROOT/deploy/transcoder.logrotate" > "$LOGROTATE"
 chmod 644 "$LOGROTATE"
+# Cap the journal (the backend's own log) on this instance: 500 MB, 14 days.
+mkdir -p /etc/systemd/journald.conf.d
+install -m 644 "$REPO_ROOT/deploy/transcoder-journald.conf" /etc/systemd/journald.conf.d/transcoder.conf
+if [ "$HAVE_SYSTEMD" -eq 1 ]; then systemctl restart systemd-journald || true; fi
 if [ "$HAVE_SYSTEMD" -eq 1 ]; then
   systemctl daemon-reload
   systemctl enable "$SERVICE" >/dev/null
@@ -230,6 +234,7 @@ sed -e "s|\${TRANSCODER_BASE_PATH}|${BASE_PATH}|g" \
     -e "s|\${TRANSCODER_BACKEND}|127.0.0.1:${BACKEND_PORT}|g" \
     -e "s|\${TRANSCODER_WEBROOT}|${WEBROOT}|g" \
     "$APP_ROOT/frontend/nginx/transcoder-locations.conf.template" > "$SNIPPET"
+install -m 644 "$REPO_ROOT/deploy/transcoder-http.nginx.conf" /etc/nginx/conf.d/transcoder-http.conf
 if [ "$SNIPPET_ONLY" -eq 0 ]; then
   sed -e "s|listen 8090;|listen ${FRONTEND_PORT};|" \
       -e "s|return 302 /transcoder/;|return 302 ${BASE_PATH}/;|" \

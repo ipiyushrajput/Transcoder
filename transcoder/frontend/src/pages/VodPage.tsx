@@ -4,7 +4,7 @@
  * on the server as well; the checks here only save a round trip.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { EncodeOptions, EsamForm, SourceInfo, Variant, VodExtras, VodInputForm, VodOutputForm } from '../api/types'
 import { EncodingOptions } from '../components/EncodingOptions'
@@ -15,6 +15,7 @@ import { VariantLadder } from '../components/VariantLadder'
 import { InlineAlert, SegmentedControl, Spinner } from '../components/ui'
 import { CheckboxField, FieldGrid, NumberInput, SelectInput, SubSection, TextArea, TextInput, Toggle } from '../components/ui/forms'
 import { IconPlay, IconPlus, IconRefresh, IconTrash } from '../components/ui/icons'
+import { useAllowedDestinations, useKeepDestinationAllowed } from '../lib/destinations'
 import { guardUnsaved, leaveForJobs, readParam } from '../lib/nav'
 import {
   buildVodPrefill,
@@ -30,6 +31,8 @@ import {
   VOD_PRESETS,
 } from '../lib/prefill'
 import { sourceInfoFromProbe } from '../lib/variant'
+
+const DEST_LABEL: Record<string, string> = { LOCAL: 'Server directory', S3: 'Amazon S3', MEDIAPACKAGE: 'MediaPackage' }
 
 type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'esam' | 'segment_length', string>>
 
@@ -125,6 +128,10 @@ export function VodPage() {
     }
   }
 
+  const allowedDest = useAllowedDestinations('vod')
+  const setDest = useCallback((d: string) => setOutput((o) => ({ ...o, output_destination: d })), [])
+  useKeepDestinationAllowed(allowedDest, output.output_destination, setDest)
+  const destOptions = allowedDest.map((d) => ({ value: d, label: DEST_LABEL[d] ?? d }))
   const isHls = output.output_type === 'HLS'
   const isS3 = output.output_destination === 'S3'
   const errorCount = Object.keys(errors).length
@@ -219,7 +226,7 @@ export function VodPage() {
               <SegmentedControl
                 ariaLabel="Destination"
                 value={output.output_destination}
-                options={[{ value: 'LOCAL', label: 'Server directory' }, { value: 'S3', label: 'Amazon S3' }]}
+                options={destOptions}
                 onChange={(v) => setOutput({ ...output, output_destination: v })}
               />
             </div>

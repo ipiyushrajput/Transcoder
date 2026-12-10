@@ -79,7 +79,7 @@ def _update_live_status_in_db(channel_id: str, status: str, pid: int = None, err
             if status in ("COMPLETED", "FAILED", "STOPPED"):
                 job.completed_at = datetime.utcnow()
             if error_message is not None:
-                job.error_message = error_message
+                job.error_message = error_message[-8000:]
             db.commit()
     except Exception as e:
         db.rollback()
@@ -143,6 +143,12 @@ def _validate_channel_request(data: dict):
             return f"Missing required field: {field}", 400
     if not data.get("variants"):
         return "At least one output variant is required", 400
+    if (data.get("output_type") or "HLS").upper() == "HLS":
+        allowed = get_settings().allowed_live_destinations
+        dest = (data.get("output_destination") or allowed[0]).upper()
+        data["output_destination"] = dest
+        if dest not in allowed:
+            return (f"Live output destination must be {', '.join(allowed)} in this environment.", 400)
     from routes.vod_routes import validate_job_options, validate_variant
     for i, v in enumerate(data.get("variants") or []):
         err = validate_variant(i, v, vod=False)

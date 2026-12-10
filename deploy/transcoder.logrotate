@@ -7,8 +7,24 @@
     daily
     maxsize 100M
     rotate 14
+    maxage 14
     dateext
     dateformat -%Y%m%d-%s
+    compress
+    delaycompress
+    copytruncate
+    missingok
+    notifempty
+    su transcoder transcoder
+}
+
+# Per-job VOD logs (logs/vod/<job_id>/job.log, error.log, ffmpeg.log). The backend caps
+# ffmpeg.log at JOB_LOG_MAX_MB and deletes job folders older than LOG_RETENTION_DAYS every
+# hour; this is the backstop for one that keeps growing.
+/var/lib/transcoder/logs/vod/*/*.log {
+    daily
+    maxsize 20M
+    rotate 2
     compress
     delaycompress
     copytruncate

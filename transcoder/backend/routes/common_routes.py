@@ -206,7 +206,7 @@ def list_jobs():
 
         job_list = []
         for j in jobs:
-            d = _serialize_job(j)
+            d = _serialize_job(j, summary=True)
             # LIVE has no known end, so it never carries a completion
             # percentage — the UI shows "In Progress" instead of a bar.
             if j.type == "LIVE":
@@ -244,6 +244,27 @@ def list_jobs():
         close_db(db)
 
 
+@common_bp.route("/jobs/summary", methods=["GET"])
+def jobs_summary():
+    """Everything the Jobs page's tiles need, in one small call: counts by status, and what
+    is encoding or on air now."""
+    from sqlalchemy import func
+    db = get_db()
+    if db is None:
+        return jsonify({"error": "Database unavailable"}), 503
+    try:
+        by_status = dict(db.query(Job.status, func.count(Job.id)).group_by(Job.status).all())
+    finally:
+        close_db(db)
+    vod = list_active_vod_jobs()
+    return jsonify({
+        "by_status": by_status,
+        "vod_running": sum(1 for j in vod if j.get("status") == "RUNNING"),
+        "vod_queued": sum(1 for j in vod if j.get("status") == "PENDING"),
+        "live_running": len(list_active_live_channels()),
+    }), 200
+
+
 @common_bp.route("/jobs/<job_id>", methods=["GET"])
 def get_job(job_id):
     db = get_db()
@@ -265,6 +286,8 @@ def get_job(job_id):
         cfg = _loads(job.config_json)
         if cfg:
             cfg.pop("mediapackage_password", None)
+            cfg.setdefault("esam_scc_xml", job.esam_scc_xml or "")
+            cfg.setdefault("esam_mcc_xml", job.esam_mcc_xml or "")
             job_data["config"] = cfg
 
         # Merge live status if job is running
@@ -344,7 +367,24 @@ def system_status():
     }), 200
 
 
-def _serialize_job(j: Job) -> dict:
+# Large or detail-only fields left out of the Jobs list: each list row stays a few hundred
+# bytes however big a job's ESAM XML is. GET /api/jobs/<id> returns them.
+_DETAIL_ONLY = ("esam_scc_xml", "esam_mcc_xml", "options", "resolved", "hls_playlist_type",
+                "hls_flags", "hls_list_size", "subtitle_url", "subtitle_language",
+                "mediapackage_user", "s3_cloudfront_domain")
+
+
+def _serialize_job(j: Job, summary: bool = False) -> dict:
+    d = _serialize_job_full(j)
+    if summary:
+        for k in _DETAIL_ONLY:
+            d.pop(k, None)
+        if d.get("error_message") and len(d["error_message"]) > 500:
+            d["error_message"] = d["error_message"][:500] + "…"
+    return d
+
+
+def _serialize_job_full(j: Job) -> dict:
     return {
         "id": j.id,
         "job_id": j.job_id,

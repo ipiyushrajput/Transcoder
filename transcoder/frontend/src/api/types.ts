@@ -186,6 +186,9 @@ export interface HealthResponse {
   checks: Record<string, HealthCheck>
   running: { vod_running: number; vod_queued?: number; live_running: number }
   limits: { max_vod_jobs: number; max_live_channels: number }
+  checked_at?: string
+  /** Output destinations the forms may offer in this environment. */
+  ui?: { vod_destinations: string[]; live_destinations: string[] }
 }
 
 // --- form state ------------------------------------------------------------------------

@@ -97,6 +97,11 @@ location = ${TRANSCODER_BASE_PATH}/api/metrics {
 }
 
 location ${TRANSCODER_BASE_PATH}/api/ {
+    # deploy/transcoder-http.nginx.conf defines the zone.
+    limit_req zone=transcoder_api burst=40 nodelay;
+    gzip on;
+    gzip_types application/json text/plain;
+    gzip_min_length 1024;
     auth_request ${TRANSCODER_BASE_PATH}/_auth;
     auth_request_set $tc_login $upstream_http_x_login_url;
     auth_request_set $tc_user $upstream_http_x_transcoder_user;
@@ -111,8 +116,9 @@ location ${TRANSCODER_BASE_PATH}/api/ {
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Prefix ${TRANSCODER_BASE_PATH};
 
-    # ESAM SCC/MCC XML travels in the start request.
-    client_max_body_size 16m;
+    # ESAM SCC/MCC XML travels in the start request (capped at ESAM_XML_MAX_KB each); the
+    # backend refuses bodies over MAX_REQUEST_MB as well.
+    client_max_body_size 2m;
     # Probing an input or reading an HLS master can take a while; the ALB allows 60 s.
     proxy_connect_timeout 5s;
     proxy_read_timeout 120s;
@@ -122,6 +128,9 @@ location ${TRANSCODER_BASE_PATH}/api/ {
 # The pages (/jobs, /vod, /live): each is a full page load of the app, so every visit is
 # checked here. An unknown path is the app, not a 404. Nested locations inherit the check.
 location ${TRANSCODER_BASE_PATH}/ {
+    gzip on;
+    gzip_types text/css application/javascript image/svg+xml;
+    gzip_min_length 1024;
     auth_request ${TRANSCODER_BASE_PATH}/_auth;
     auth_request_set $tc_login $upstream_http_x_login_url;
     error_page 401 = @transcoder_login;

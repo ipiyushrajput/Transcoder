@@ -81,7 +81,10 @@ def _save_job_to_db(job_config: dict, job_id: str, playback_url: str,
             esam_enabled=job_config.get("esam_enabled", False),
             esam_scc_xml=job_config.get("esam_scc_xml"),
             esam_mcc_xml=job_config.get("esam_mcc_xml"),
-            playback_url=playback_url, config_json=json.dumps(job_config),
+            playback_url=playback_url,
+            # The ESAM XML has its own columns; it is not stored a second time in config_json.
+            config_json=json.dumps({k: v for k, v in job_config.items()
+                                    if k not in ("esam_scc_xml", "esam_mcc_xml")}),
             options_json=json.dumps(opts), idempotency_key=idempotency_key,
             request_hash=request_hash)
         db.add(job)
@@ -120,6 +123,8 @@ def update_job_fields(job_id: str, **fields) -> None:
     except Exception as e:
         db.rollback()
         logging.error(f"DB update for {job_id} failed: {e}")
+        from routes.health_routes import mark_degraded
+        mark_degraded("database", "A job's state could not be saved to the database.")
     finally:
         close_db(db)
 
@@ -296,6 +301,14 @@ def start_job():
     err = validate_job_options(data) or _validate_clips(data.get("clips") or [])
     if err:
         return jsonify({"error": err}), 400
+    limit_kb = s.esam_xml_max_kb
+    for key, label in (("esam_scc_xml", "SCC"), ("esam_mcc_xml", "MCC")):
+        if len((data.get(key) or "").encode("utf-8")) > limit_kb * 1024:
+            return jsonify({"error": f"The {label} XML is larger than {limit_kb} KB "
+                                     f"(ESAM_XML_MAX_KB)."}), 400
+    if not data.get("esam_enabled"):
+        # ESAM off: nothing of it is stored.
+        data["esam_scc_xml"] = data["esam_mcc_xml"] = ""
     if data.get("esam_enabled"):
         from esam_processor import mcc_problem, normalize_xml_input, scc_problem
         err = scc_problem(data.get("esam_scc_xml") or "") or mcc_problem(data.get("esam_mcc_xml") or "")
@@ -310,9 +323,11 @@ def start_job():
             raise ValueError
     except (TypeError, ValueError):
         return jsonify({"error": "segment_length must be 0.5 .. 60 seconds"}), 400
-    dest = (data.get("output_destination") or "LOCAL").upper()
-    if dest not in ("LOCAL", "S3"):
-        return jsonify({"error": "VOD output destination must be LOCAL or S3"}), 400
+    allowed = s.allowed_vod_destinations
+    dest = (data.get("output_destination") or allowed[0]).upper()
+    if dest not in allowed:
+        return jsonify({"error": f"VOD output destination must be {' or '.join(allowed)} "
+                                 f"in this environment."}), 400
     if (data.get("output_type") or "HLS").upper() not in ("HLS", "MP4"):
         return jsonify({"error": "VOD output type must be HLS or MP4"}), 400
 

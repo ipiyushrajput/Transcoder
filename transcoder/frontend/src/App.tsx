@@ -41,7 +41,7 @@ export default function App() {
     queryKey: ['health'],
     queryFn: api.health,
     refetchInterval: HOUR,
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: false,
   })
 
   if (!tab) return null
