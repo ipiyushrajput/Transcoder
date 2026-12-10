@@ -71,6 +71,9 @@ def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     action = args[0] if args else "status"
     s = get_settings()
+    if s.db_engine == "sqlite":
+        # sqlite creates the file but not its folder (a fresh data dir, e.g. in CI).
+        s.data_dir.mkdir(parents=True, exist_ok=True)
     engine = create_engine(s.database_url())
     try:
         if action == "upgrade":

@@ -198,3 +198,13 @@ def test_valid_portal_token_is_rechecked_at_most_every_4h(env, monkeypatch):
     _, until = auth._cache[auth._digest(token)]
     assert until - time.time() <= 4 * 3600 + 5
     auth.clear_cache()
+
+
+def test_migrations_cli_creates_a_missing_sqlite_data_dir(env, tmp_path):
+    """CI runs `python -m migrations upgrade` with a data dir that does not exist yet."""
+    import migrations
+    data = tmp_path / "missing" / "transcoder"
+    env(DB_ENGINE="sqlite", TRANSCODER_DATA_DIR=str(data))
+    assert migrations.main(["upgrade"]) == 0
+    assert (data / "transcoder.db").is_file()
+    assert migrations.main(["status"]) == 0
