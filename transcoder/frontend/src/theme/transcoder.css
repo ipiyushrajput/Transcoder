@@ -1,0 +1,18 @@
+/*
+ * Transcoder additions to Signal Clarity. Loaded after index.css (a verbatim copy of
+ * StreamLens's), which stays untouched so it can be re-synced. Same tokens only.
+ */
+
+/* Dense tables (the Jobs list): same look as .table, tighter cell padding. */
+.table-compact thead th,
+.table-compact tbody td {
+  @apply px-3;
+}
+.table-compact thead th:first-child,
+.table-compact tbody td:first-child {
+  @apply pl-5;
+}
+.table-compact thead th:last-child,
+.table-compact tbody td:last-child {
+  @apply pr-5;
+}

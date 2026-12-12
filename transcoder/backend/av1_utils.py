@@ -39,7 +39,7 @@ AV1_PREFERENCE = ["libsvtav1", "libaom-av1", "librav1e"]
 _availability_cache = {}
 
 
-def available_av1_encoders(ffmpeg_path: str = "ffmpeg", refresh: bool = False):
+def available_av1_encoders(ffmpeg_path: str = None, refresh: bool = False):
     """Return the set of AV1 encoders this FFmpeg build actually supports.
 
     Private encoder options (-svtav1-params, -aom-params, -cpu-used, -tiles, …)
@@ -48,6 +48,9 @@ def available_av1_encoders(ffmpeg_path: str = "ffmpeg", refresh: bool = False):
     an encoder the build lacks. Returns None if `ffmpeg -encoders` could not be
     run (detection unavailable → callers should degrade gracefully, not block).
     """
+    if ffmpeg_path is None:
+        from config import get_settings
+        ffmpeg_path = get_settings().ffmpeg_path
     if not refresh and ffmpeg_path in _availability_cache:
         return _availability_cache[ffmpeg_path]
     found = None
@@ -66,7 +69,7 @@ def available_av1_encoders(ffmpeg_path: str = "ffmpeg", refresh: bool = False):
     return found
 
 
-def default_av1_encoder(ffmpeg_path: str = "ffmpeg") -> str:
+def default_av1_encoder(ffmpeg_path: str = None) -> str:
     """First available AV1 encoder in preference order (falls back to libsvtav1
     when detection is unavailable)."""
     avail = available_av1_encoders(ffmpeg_path)
@@ -163,7 +166,7 @@ def av1_video_args(codec: str, index, bitrate: int, gop_frames: int,
     return args
 
 
-def validate_av1_variants(variants: list, ffmpeg_path: str = "ffmpeg"):
+def validate_av1_variants(variants: list, ffmpeg_path: str = None):
     """Return an error string if any variant requests an AV1 encoder that this
     FFmpeg build does not provide, else None. Skips the check when detection is
     unavailable (returns None) so a probe failure never blocks a valid job."""

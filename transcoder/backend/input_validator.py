@@ -3,12 +3,53 @@ import json
 import logging
 import requests
 import os
-import ssl
-import urllib.request
-import urllib.parse
+
+
+MAX_REDIRECTS = 5
+
+
+def _fetch_checked(url, check, unsafe_error):
+    """HEAD (or GET when HEAD is refused) following redirects one hop at a time, checking
+    every target BEFORE it is contacted: requests' own allow_redirects would reach an internal
+    host first and only then let us look at where it went. Returns the final response, or a
+    refusal message."""
+    from urllib.parse import urljoin
+    current = url
+    for _ in range(MAX_REDIRECTS + 1):
+        resp = requests.head(current, timeout=15, allow_redirects=False)
+        if resp.status_code == 405:
+            resp = requests.get(current, timeout=15, allow_redirects=False, stream=True)
+            resp.close()
+        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+            current = urljoin(current, resp.headers["Location"])
+            try:
+                check(current, "Redirect target")
+            except unsafe_error as e:
+                return str(e)
+            continue
+        return resp
+    return f"Too many redirects (more than {MAX_REDIRECTS})."
+
+
+# Probing an input can take up to a minute (HTTP checks + ffprobe). The backend has a small,
+# fixed set of request threads (one of them must stay free for the login check nginx asks for
+# every request), so only a few probes run at once; the rest are told to retry (429).
+import threading  # noqa: E402
+PROBE_CONCURRENCY = 4
+_probe_slots = threading.BoundedSemaphore(PROBE_CONCURRENCY)
 
 
 def validate_input_url(url: str) -> dict:
+    if not _probe_slots.acquire(blocking=False):
+        return {"valid": False, "busy": True, "probe": None,
+                "message": "Too many inputs are being checked right now. Try again in a moment."}
+    try:
+        return _validate_input_url(url)
+    finally:
+        _probe_slots.release()
+
+
+def _validate_input_url(url: str) -> dict:
     """
     Validate input URL accessibility. Returns dict with:
     - valid: bool
@@ -21,12 +62,21 @@ def validate_input_url(url: str) -> dict:
         result["message"] = "Input URL is empty"
         return result
 
+    # Never let the probe reach internal hosts or the metadata service (see safety.py).
+    from safety import check_input_url, UnsafeRequest
+    try:
+        check_input_url(url)
+    except UnsafeRequest as e:
+        result["message"] = str(e)
+        return result
+
     # HTTP/HTTPS URL check
     if url.startswith(("http://", "https://")):
         try:
-            resp = requests.head(url, timeout=15, allow_redirects=True, verify=False)
-            if resp.status_code == 405:
-                resp = requests.get(url, timeout=15, allow_redirects=True, verify=False, stream=True)
+            resp = _fetch_checked(url, check_input_url, UnsafeRequest)
+            if isinstance(resp, str):
+                result["message"] = resp
+                return result
             if resp.status_code == 403:
                 result["message"] = "Access denied (HTTP 403)"
                 return result
@@ -83,8 +133,10 @@ def validate_input_url(url: str) -> dict:
 def run_ffprobe(url: str) -> dict:
     """Run ffprobe and return stream info as dict."""
     try:
+        from config import get_settings
+        ffprobe = get_settings().ffprobe_path
         cmd = [
-            "ffprobe",
+            ffprobe,
             "-v", "quiet",
             "-print_format", "json",
             "-show_streams",
@@ -95,7 +147,7 @@ def run_ffprobe(url: str) -> dict:
 
         # For RTMP/SRT live streams, limit analysis time
         if url.startswith(("rtmp://", "srt://")):
-            cmd = ["ffprobe", "-v", "quiet", "-print_format", "json",
+            cmd = [ffprobe, "-v", "quiet", "-print_format", "json",
                    "-show_streams", "-show_format", "-t", "5",
                    "-analyzeduration", "5000000", "-probesize", "5000000"]
 
@@ -155,6 +207,10 @@ def parse_probe_info(probe: dict) -> dict:
                 "fps": stream.get("avg_frame_rate"),
                 "bitrate_kbps": round(int(stream.get("bit_rate", 0)) / 1000) if stream.get("bit_rate") else None,
                 "pixel_format": stream.get("pix_fmt"),
+                "pix_fmt": stream.get("pix_fmt"),
+                "field_order": stream.get("field_order"),
+                "sample_aspect_ratio": stream.get("sample_aspect_ratio"),
+                "color_primaries": stream.get("color_primaries"),
             })
         elif codec_type == "audio":
             info["audio"].append({

@@ -4,3 +4,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 transcoder/backend/logs/
+
+# secrets and runtime data
+.env
+!.env.example
+transcoder/backend/var/
+.venv/

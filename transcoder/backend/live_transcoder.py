@@ -10,13 +10,17 @@ from datetime import datetime
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
-from s3_uploader import build_s3_client, start_live_upload_watcher
+from s3_uploader import (build_s3_client, start_live_upload_watcher, effective_s3_location,
+                         s3_playback_url)
+from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
 from hls_input import resolve_live_input, should_loop
+import media
 
 _live_channels = {}
 _live_locks = {}
-_executor = ThreadPoolExecutor(max_workers=10)
+# One supervisor thread per running channel, so the pool must fit the cap.
+_executor = ThreadPoolExecutor(max_workers=max(1, get_settings().max_live_channels) + 2)
 _channel_log_paths = {}  # channel_id -> log_path (survives cleanup for log retrieval)
 
 # Loop supervision: a run shorter than this is treated as a failed start rather
@@ -27,14 +31,52 @@ _MAX_CONSECUTIVE_FAST_RESTARTS = 5
 _RESTART_BACKOFF_SECONDS = 2.0
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-_LOGS_DIR = os.path.join(_BACKEND_DIR, "logs")
-os.makedirs(_LOGS_DIR, exist_ok=True)
+_LOGS_DIR = str(get_settings().log_dir)
+# Created lazily (at job start): an unwritable directory must not stop the API from
+# importing; /api/health reports it instead.
 
 
 def _sanitize_filename(name: str) -> str:
     import re
     safe = re.sub(r'[^\w\-]', '_', name.strip())
     return safe[:80] or "channel"
+
+
+def staged_hls_flags(flags: str) -> str:
+    """HLS flags for output that is uploaded and then removed from this server.
+
+    temp_file: FFmpeg writes each segment and playlist to name.tmp and renames it when
+    complete, so the uploader never sees a half-written file. delete_segments is dropped:
+    the uploader deletes each segment itself once S3 has it."""
+    parts = [f for f in (flags or "").split("+") if f and f != "delete_segments"]
+    if "temp_file" not in parts:
+        parts.append("temp_file")
+    return "+".join(parts)
+
+
+def mediapackage_target(url: str, user: str = "", password: str = "") -> dict:
+    """Split a MediaPackage HLS ingest URL (…/in/v2/<id>/<id>/channel) into the directory
+    FFmpeg PUTs into and the file stem, with the ingest credentials in the URL (MediaPackage
+    authenticates ingest with HTTP digest, which FFmpeg answers from the URL's userinfo)."""
+    from urllib.parse import quote, urlsplit, urlunsplit
+    parts = urlsplit((url or "").strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("MediaPackage ingest URL must be an http(s) URL")
+    path = parts.path.rstrip("/")
+    directory, _, last = path.rpartition("/")
+    stem = last[:-5] if last.endswith(".m3u8") else last
+    if not stem:
+        raise ValueError("MediaPackage ingest URL has no channel name (…/channel)")
+    netloc = parts.hostname + (f":{parts.port}" if parts.port else "")
+    if user:
+        netloc = f"{quote(user, safe='')}:{quote(password or '', safe='')}@{netloc}"
+    return {"base": urlunsplit((parts.scheme, netloc, directory, "", "")), "stem": stem}
+
+
+def redact(text: str) -> str:
+    """Hide credentials in URLs (scheme://user:secret@host) before anything is logged."""
+    import re
+    return re.sub(r"(://[^/\s:@]+):[^/\s@]*@", r"\1:***@", text)
 
 
 def _av1_segment_ext(variants: list) -> str:
@@ -60,8 +102,20 @@ def build_live_hls_command(
     ffmpeg_path: str = "ffmpeg",
     input_type: str = "HLS",
     loop_input: bool = False,
+    remote: Optional[dict] = None,
+    resolved: Optional[dict] = None,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
+
+    `resolved` (from resolve_live_params) carries the rungs with every "follow source"
+    value filled in from a probe of the input — resolution, frame rate (fps filter), GOP,
+    video format, colour tags — plus deinterlace, aspect handling, audio sample rate and
+    channels, and whether the input has audio at all. Without it the raw variants are used
+    as before.
+
+    `remote` = {"base": <URL directory, credentials included>, "stem": <name>} makes FFmpeg
+    push the whole output with HTTP PUT (MediaPackage ingest) instead of writing files on
+    this server: playlists <stem>.m3u8 / <stem>_<rung>.m3u8 and segments next to them.
 
     `loop_input` restarts a finite source from the beginning when it ends
     (-stream_loop -1), so the live output keeps running indefinitely. Callers
@@ -69,17 +123,26 @@ def build_live_hls_command(
     just emits the flag.
     """
     num = len(variants)
+    has_audio = True if resolved is None else bool(resolved.get("has_audio"))
 
-    filter_parts = [f"[0:v]split={num}{''.join(f'[v{i}]' for i in range(num))}"]
-    for i, v in enumerate(variants):
-        w, h = v["width"], v["height"]
+    if resolved is not None:
+        deint = f"{media.YADIF}," if resolved.get("deinterlace") else ""
+        filter_parts = [f"[0:v]{deint}split={num}{''.join(f'[v{i}]' for i in range(num))}"]
+        for i, v in enumerate(variants):
+            filter_parts.append(
+                f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}[v{i}out]")
+    else:
+        filter_parts = [f"[0:v]split={num}{''.join(f'[v{i}]' for i in range(num))}"]
+        for i, v in enumerate(variants):
+            w, h = v["width"], v["height"]
+            filter_parts.append(
+                f"[v{i}]scale=w={w}:h={h}:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[v{i}out]"
+            )
+    if has_audio:
         filter_parts.append(
-            f"[v{i}]scale=w={w}:h={h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[v{i}out]"
+            f"[0:a]asplit={num}{''.join(f'[a{i}out]' for i in range(num))}"
         )
-    filter_parts.append(
-        f"[0:a]asplit={num}{''.join(f'[a{i}out]' for i in range(num))}"
-    )
     filter_complex = "; ".join(filter_parts)
 
     cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "warning"]
@@ -106,19 +169,26 @@ def build_live_hls_command(
     cmd.extend(["-i", input_url])
     cmd.extend(["-filter_complex", filter_complex])
 
+    audio_opts = (resolved or {}).get("audio") or {}
     for i, v in enumerate(variants):
         codec = v.get("video_codec", "libx264")
-        bitrate = v.get("video_bitrate", 2000000)
-        framerate = v.get("framerate", "25")
-        gop = int(v.get("gop", 60))
-        ref = int(v.get("reference_frames", 2))
-        profile = v.get("profile", "main")
-        level = v.get("level", "4.1")
-        audio_codec = v.get("audio_codec", "aac")
-        audio_bitrate = v.get("audio_bitrate", 128000)
-        sample_rate = v.get("sample_rate", 48000)
+        bitrate = int(v.get("video_bitrate") or 2000000)
+        framerate = v.get("framerate") or "25"
+        gop = int(v["gop_frames"]) if resolved is not None else int(v.get("gop") or 60)
+        # Rows restored after a restart carry None for values never set: use the defaults.
+        ref = int(v.get("reference_frames") or 2)
+        profile = v.get("profile") or "main"
+        level = v.get("level") or "4.1"
+        audio_codec = v.get("audio_codec") or "aac"
+        audio_bitrate = v.get("audio_bitrate") or 128000
+        sample_rate = v.get("sample_rate") or 48000
+        maxrate = int(v.get("maxrate") or 0) or bitrate
+        bufsize = int(v.get("bufsize") or 0) or 2 * maxrate
+        crf_mode = resolved is not None and (v.get("rate_control") or "cbr").lower() == "crf"
 
-        cmd.extend(["-map", f"[v{i}out]", "-map", f"[a{i}out]"])
+        cmd.extend(["-map", f"[v{i}out]"])
+        if has_audio:
+            cmd.extend(["-map", f"[a{i}out]"])
 
         if is_av1(codec):
             # AV1: library-specific encoder args (low-latency tuning for live);
@@ -128,47 +198,92 @@ def build_live_hls_command(
                                       v.get("av1_preset"), low_latency=True))
         else:
             cmd.extend([f"-c:v:{i}", codec])
+            rc = (f"vbv-maxrate={maxrate // 1000}:vbv-bufsize={bufsize // 1000}" if crf_mode else
+                  f"nal-hrd=cbr:bitrate={bitrate // 1000}:vbv-maxrate={maxrate // 1000}:"
+                  f"vbv-bufsize={bufsize // 1000}")
             if codec == "libx264":
-                x264_params = (
-                    f"rc-lookahead=16:bframes=2:ref={ref}:nal-hrd=cbr:"
-                    f"bitrate={bitrate // 1000}:vbv-maxrate={bitrate // 1000}:"
-                    f"vbv-bufsize={bitrate // 500}"
-                )
-                cmd.extend([
-                    f"-x264-params:v:{i}", x264_params,
-                    f"-profile:v:{i}", profile,
-                    f"-level:v:{i}", level,
-                ])
+                x264_params = f"rc-lookahead=16:bframes=2:ref={ref}:{rc}"
+                if resolved is not None:
+                    x264_params += f":keyint={gop}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
+                cmd.extend([f"-x264-params:v:{i}", x264_params])
+                if str(profile or "auto").lower() != "auto":
+                    prof = profile
+                    if resolved is not None and "10" in v.get("pix_fmt", "") and \
+                            str(profile).lower() in ("main", "high", "baseline"):
+                        prof = "high10"
+                    cmd.extend([f"-profile:v:{i}", prof])
+                if str(level or "auto").lower() not in ("auto", ""):
+                    cmd.extend([f"-level:v:{i}", str(level)])
             elif codec == "libx265":
-                x265_params = (
-                    f"rc-lookahead=16:bframes=2:ref={ref}:"
-                    f"vbv-maxrate={bitrate // 1000}:vbv-bufsize={bitrate // 500}"
-                )
-                cmd.extend([
-                    f"-x265-params:v:{i}", x265_params,
-                    f"-tag:v:{i}", "hvc1",
-                ])
+                rc265 = rc.replace("nal-hrd=cbr:", "").replace(f"bitrate={bitrate // 1000}:", "")
+                x265_params = f"rc-lookahead=16:bframes=2:ref={ref}:{rc265}"
+                if resolved is not None:
+                    x265_params += f":keyint={gop}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
+                cmd.extend([f"-x265-params:v:{i}", x265_params, f"-tag:v:{i}", "hvc1"])
+            if crf_mode:
+                cmd.extend([f"-crf:v:{i}", str(v.get("crf"))])
+            else:
+                cmd.extend([f"-b:v:{i}", str(bitrate)])
             cmd.extend([
-                f"-b:v:{i}", str(bitrate),
                 f"-g:v:{i}", str(gop),
-                f"-preset:v:{i}", preset,
+                f"-preset:v:{i}", str(v.get("preset") or preset),
             ])
 
-        cmd.extend([
-            f"-r:v:{i}", str(framerate),
-            f"-pix_fmt:v:{i}", "yuv420p",
-            f"-c:a:{i}", audio_codec,
-            f"-b:a:{i}", str(audio_bitrate),
-            f"-ar:a:{i}", str(sample_rate),
-        ])
+        if resolved is not None:
+            # Frame rate comes from the fps filter in the graph.
+            cmd.extend([f"-pix_fmt:v:{i}", v["pix_fmt"], f"-color_range:v:{i}", v["color_range"]])
+            if v.get("color_tags"):
+                prim, trc, spc = v["color_tags"]
+                for opt, val in (("color_primaries", prim), ("color_trc", trc), ("colorspace", spc)):
+                    if val:
+                        cmd.extend([f"-{opt}:v:{i}", val])
+        else:
+            cmd.extend([f"-r:v:{i}", str(framerate), f"-pix_fmt:v:{i}", "yuv420p"])
+        if has_audio:
+            cmd.extend([f"-c:a:{i}", audio_codec, f"-b:a:{i}", str(audio_bitrate)])
+            sr = audio_opts.get("sample_rate") if resolved is not None else sample_rate
+            if sr:
+                cmd.extend([f"-ar:a:{i}", str(sr)])
+            if audio_opts.get("channels"):
+                cmd.extend([f"-ac:a:{i}", str(audio_opts["channels"])])
 
     stream_map = " ".join(
-        f"v:{i},a:{i},name:{v.get('height', str(i))}p"
+        (f"v:{i},a:{i}" if has_audio else f"v:{i}")
+        + f",name:{v.get('name') or str(v.get('height', i)) + 'p'}"
         for i, v in enumerate(variants)
     )
     cmd.extend(["-var_stream_map", stream_map])
 
     use_av1 = variants_use_av1(variants)
+
+    if remote:
+        # MediaPackage (or any HLS ingest that accepts PUT): nothing is written locally.
+        base, stem = remote["base"].rstrip("/"), remote["stem"]
+        cmd.extend([
+            "-f", "hls",
+            "-method", "PUT",
+            # Keep the channel up through a transient ingest error rather than exiting.
+            "-ignore_io_errors", "1",
+            "-start_number", "1",
+            "-hls_time", str(segment_size),
+            "-hls_list_size", str(hls_list_size),
+            "-master_pl_name", f"{stem}.m3u8",
+            "-hls_flags", hls_flags,
+        ])
+        if use_av1:
+            seg_ext = _av1_segment_ext(variants)
+            cmd.extend([
+                "-hls_segment_type", "fmp4",
+                "-hls_fmp4_init_filename", f"{stem}_init_%v.mp4",
+                "-hls_segment_filename", f"{base}/{stem}_%v_%05d.{seg_ext}",
+            ])
+        else:
+            cmd.extend([
+                "-hls_segment_type", "mpegts",
+                "-hls_segment_filename", f"{base}/{stem}_%v_%05d.ts",
+            ])
+        cmd.append(f"{base}/{stem}_%v.m3u8")
+        return cmd
 
     # AV1 cannot be carried in MPEG-TS: switch the whole output to fragmented
     # MP4 (CMAF) when any variant is AV1. fMP4 is valid for AVC/HEVC too, so a
@@ -210,6 +325,52 @@ def build_live_hls_command(
     return cmd
 
 
+LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
+                    "audio_sample_rate", "audio_channels")
+
+
+def _needs_probe(cfg: dict) -> bool:
+    """True when some value can only come from the input (follow source)."""
+    for v in cfg.get("variants") or []:
+        if str(v.get("resolution", "")).lower() == "source" or media.is_source_dim(v.get("width")):
+            return True
+        if media.is_source(v.get("framerate", "source")) or str(v.get("framerate")).lower() == "half":
+            return True
+        if media.is_source(v.get("video_format", "source")):
+            return True
+    return False
+
+
+def resolve_live_params(cfg: dict, source_url: str, log=logging.info) -> dict:
+    """Probe the input and resolve every follow-source value for the live command.
+
+    Raises media.ResolveError when a value that must follow the source cannot be read.
+    A probe failure is tolerated when nothing needs it (the old behaviour)."""
+    seg = float(cfg.get("segment_length") or 4)
+    opts = {k: cfg[k] for k in LIVE_OPTION_KEYS if k in cfg}
+    push_input = str(source_url).lower().startswith(("rtmp://", "rtmps://", "srt://", "udp://", "rtsp://"))
+    try:
+        if push_input and not _needs_probe(cfg):
+            # A live push source may accept a single connection: do not spend it on a probe
+            # when every rendition has fixed values.
+            raise media.ResolveError("not probed (fixed ladder on a live push input)")
+        probe = media.probe_media(source_url)
+        log(f"Source: {media.describe_source(probe)}")
+    except media.ResolveError as e:
+        if _needs_probe(cfg):
+            raise media.ResolveError(f"The input could not be probed ({e}), and the ladder "
+                                     f"follows the source for resolution, frame rate or format.")
+        log(f"Input probe failed ({e}); using the ladder's fixed values.")
+        probe = {"has_video": True, "has_audio": True, "fps": None, "bit_depth": 8,
+                 "color_range": "tv", "is_interlaced": None}
+    variants = [dict(v) for v in cfg.get("variants") or []]
+    rungs = media.resolve_variants(variants, opts, probe, seg)
+    return {"rungs": rungs, "audio": media.resolve_audio(opts, probe, variants),
+            "deinterlace": media.should_deinterlace(opts.get("deinterlace", "auto"), probe),
+            "aspect_mode": opts.get("aspect_mode") or "pad",
+            "has_audio": bool(probe.get("has_audio", True)), "probe": probe}
+
+
 def build_live_rtmp_passthrough_command(
     input_url: str,
     rtmp_output_url: str,
@@ -242,18 +403,25 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     """
     channel_id = channel_config.get("channel_id") or str(uuid.uuid4())
     name = channel_config.get("name", channel_id)
-    ffmpeg_path = "ffmpeg"
+    ffmpeg_path = get_settings().ffmpeg_path
 
     logging.info(f"[LIVE:{name}] Starting channel {channel_id}")
 
-    tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_")
+    work_root = get_settings().work_dir
+    work_root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_", dir=str(work_root))
 
-    # When destination is LOCAL and a path is provided, write segments directly
-    # there; otherwise use a sub-dir of tmp_dir (for S3 / MediaPackage).
+    # Where segments go:
+    #   LOCAL        -> the channel's directory (under TRANSCODER_OUTPUT_ROOT on a server);
+    #   S3           -> a staging directory in the work dir; each segment is uploaded and
+    #                   deleted as soon as it is complete, the directory removed on stop;
+    #   MEDIAPACKAGE -> pushed straight to the ingest URL with HTTP PUT; nothing on disk.
     dest = channel_config.get("output_destination", "LOCAL").upper()
     _local_path = channel_config.get("local_path", "").strip()
     if dest == "LOCAL" and _local_path:
         output_dir = _local_path
+    elif dest == "MEDIAPACKAGE":
+        output_dir = tmp_dir          # only FFmpeg's working directory; it writes nothing here
     else:
         output_dir = os.path.join(tmp_dir, "hls")
     os.makedirs(output_dir, exist_ok=True)
@@ -273,7 +441,12 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     # Resolve an ABR master playlist down to its highest-quality variant so
     # FFmpeg reads one media playlist directly instead of re-fetching the
     # master. Failures here degrade to the original URL (never block a start).
-    resolution = resolve_live_input(input_url, input_type)
+    from safety import check_input_url
+    resolution = resolve_live_input(input_url, input_type,
+                                    guard=lambda u: check_input_url(u, "Variant URL"))
+    if resolution.get("refused"):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"success": False, "error": resolution["error"]}
     for warn in resolution.get("warnings", []):
         logging.warning(f"[LIVE:{name}] {warn}")
     if resolution.get("is_master") and resolution.get("selected_variant"):
@@ -295,16 +468,40 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     if output_type == "RTMP":
         rtmp_url = channel_config.get("rtmp_output_url", "")
         if not rtmp_url:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": "RTMP output URL required"}
         ffmpeg_cmd = build_live_rtmp_passthrough_command(
             source_url, rtmp_url, ffmpeg_path, loop_input=loop_active)
     else:
         hls_list_size = int(channel_config.get("hls_list_size", 6))
         hls_flags = channel_config.get("hls_flags", "delete_segments+append_list")
+        remote = None
+        if dest == "S3":
+            hls_flags = staged_hls_flags(hls_flags)
+        elif dest == "MEDIAPACKAGE":
+            try:
+                remote = mediapackage_target(channel_config.get("mediapackage_url", ""),
+                                             channel_config.get("mediapackage_user", ""),
+                                             channel_config.get("mediapackage_password", ""))
+            except ValueError as e:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return {"success": False, "error": str(e)}
+            # MediaPackage keeps its own window; there is nothing local to delete.
+            hls_flags = "+".join(f for f in hls_flags.split("+") if f and f != "delete_segments") or "append_list"
+        try:
+            resolved = resolve_live_params(channel_config, source_url,
+                                           log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+        except (media.ResolveError, ValueError) as e:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return {"success": False, "error": str(e)}
+        logging.info(f"[LIVE:{name}] Resolved rungs: " + ", ".join(
+            f"{r['name']} {r['width']}x{r['height']}@{media.fps_str(r['fps'])} gop={r['gop_frames']} "
+            f"{r['pix_fmt']}" for r in resolved["rungs"]))
         ffmpeg_cmd = build_live_hls_command(
             input_url=source_url,
             output_dir=output_dir,
-            variants=variants,
+            variants=resolved["rungs"],
+            resolved=resolved,
             segment_size=segment_size,
             master_filename=master_filename,
             preset=preset,
@@ -313,33 +510,52 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             ffmpeg_path=ffmpeg_path,
             input_type=input_type,
             loop_input=loop_active,
+            remote=remote,
         )
 
     safe_name = _sanitize_filename(name)
-    log_path = os.path.join(_LOGS_DIR, f"{safe_name}_live.log")
+    # The id is part of the name: two channels with the same name never share a log.
+    log_path = os.path.join(_LOGS_DIR, f"{safe_name}_{channel_id[:8]}_live.log")
     _channel_log_paths[channel_id] = log_path
-    logging.info(f"[LIVE:{name}] FFmpeg cmd: {' '.join(ffmpeg_cmd)}")
+    logging.info(f"[LIVE:{name}] FFmpeg cmd: {redact(' '.join(ffmpeg_cmd))}")
     logging.info(f"[LIVE:{name}] FFmpeg log: {log_path}")
 
     # Start S3 watcher
     observer = handler = periodic = None
     s3_client = None
     if dest == "S3" and output_type == "HLS":
-        bucket = channel_config.get("s3_bucket", "")
-        s3_prefix = channel_config.get("s3_path", name).strip("/")
+        bucket, s3_prefix = effective_s3_location(channel_config, name)
         try:
             s3_client = build_s3_client()
-            observer, handler, periodic = start_live_upload_watcher(output_dir, bucket, s3_prefix, s3_client)
-            logging.info(f"[LIVE:{name}] S3 watcher started: s3://{bucket}/{s3_prefix}")
+            observer, handler, periodic = start_live_upload_watcher(
+                output_dir, bucket, s3_prefix, s3_client, delete_after_upload=True)
+            logging.info(f"[LIVE:{name}] Uploading to s3://{bucket}/{s3_prefix} "
+                         f"(segments deleted locally once uploaded)")
         except Exception as e:
-            logging.error(f"[LIVE:{name}] S3 watcher start failed: {e}")
+            # Without the uploader, segments would pile up on this server and never reach
+            # S3: refuse to start instead.
+            logging.error(f"[LIVE:{name}] S3 uploader could not start: {e}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return {"success": False, "error": f"S3 upload could not start: {e}"}
 
     # For fMP4/AV1 output we use bare filenames, so run ffmpeg with cwd=output
     # dir (see build_live_hls_command) — this keeps the init segment and media
     # segments together regardless of OS path separators.
-    ff_cwd = output_dir if (output_type == "HLS" and variants_use_av1(variants)) else None
-    with open(log_path, "w") as log_f:
-        process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
+    ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants) or dest == "MEDIAPACKAGE")) else None
+    from logging_setup import rotate_channel_log
+    try:
+        os.makedirs(_LOGS_DIR, exist_ok=True)
+        rotate_channel_log(log_path)
+        # Append mode (O_APPEND): after logrotate's copytruncate FFmpeg writes at the new end
+        # of the file instead of its old offset (which left the file full of NUL bytes).
+        with open(log_path, "a") as log_f:
+            process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
+    except Exception as e:
+        logging.error(f"[LIVE:{name}] FFmpeg could not start: {e}")
+        _stop_watchers({"observer": observer, "handler": handler, "periodic": periodic})
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _channel_log_paths.pop(channel_id, None)
+        return {"success": False, "error": f"FFmpeg could not start: {e}"}
 
     lock = threading.Lock()
     _live_locks[channel_id] = lock
@@ -386,12 +602,7 @@ def _build_live_playback_url(config: dict) -> str:
     dest = config.get("output_destination", "LOCAL").upper()
     master = config.get("master_filename", "live")
     if dest == "S3":
-        cf = config.get("s3_cloudfront_domain", "").rstrip("/")
-        s3_path = config.get("s3_path", "").strip("/")
-        if cf:
-            return f"{cf}/{s3_path}/{master}.m3u8"
-        bucket = config.get("s3_bucket", "")
-        return f"https://{bucket}.s3.amazonaws.com/{s3_path}/{master}.m3u8"
+        return s3_playback_url(config, master, config.get("name", ""))
     elif dest == "MEDIAPACKAGE":
         return config.get("mediapackage_url", "")
     else:
@@ -400,9 +611,13 @@ def _build_live_playback_url(config: dict) -> str:
 
 
 def _stop_watchers(pinfo: dict):
+    """Stop the S3 uploader after one last sweep, so the final segment and the final
+    playlist reach S3 before the staging directory is deleted."""
     try:
         if pinfo.get("periodic"):
             pinfo["periodic"].stop()
+            pinfo["periodic"].settle = 0
+            pinfo["periodic"].scan_once()
         if pinfo.get("handler"):
             pinfo["handler"].stop()
         if pinfo.get("observer") and pinfo["observer"].is_alive():
@@ -436,10 +651,13 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
     row the channel is marked FAILED instead of spinning.
     """
     consecutive_fast = 0
+    # The run this monitor supervises: an Edit replaces it with a new run (and a new monitor)
+    # under the same channel id, and this monitor must then leave the new run alone.
+    own = _live_channels.get(channel_id)
 
     while True:
         pinfo = _live_channels.get(channel_id)
-        if not pinfo:
+        if not pinfo or pinfo is not own:
             return
         process = pinfo["process"]
         name = pinfo["channel_config"].get("name", channel_id)
@@ -457,6 +675,8 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
         pinfo = _live_channels.get(channel_id)
         if not pinfo or pinfo.get("manual_stop"):
             return  # stop_live_channel owns teardown
+        if _shutting_down.is_set():
+            return  # the service is stopping: the row stays RUNNING and the next process resumes it
 
         # ---- loop restart path -------------------------------------------
         if pinfo.get("loop"):
@@ -518,6 +738,27 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
         _live_locks.pop(channel_id, None)
 
 
+_shutting_down = threading.Event()
+
+
+def shutdown() -> None:
+    """The process is stopping: end every channel's FFmpeg (so none is orphaned) without
+    recording the channels as stopped or failed. Their rows stay RUNNING, and the next
+    process starts them again under the same ids (TRANSCODER_RESUME_LIVE)."""
+    _shutting_down.set()
+    for pinfo in list(_live_channels.values()):
+        proc = pinfo.get("process")
+        try:
+            if proc and proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+        try:
+            _stop_watchers(pinfo)       # last segments and playlists still reach S3
+        except Exception:
+            pass
+
+
 def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:
     """Stop a live channel."""
     lock = _live_locks.get(channel_id)
@@ -538,8 +779,6 @@ def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:
         pinfo["manual_stop"] = True
         pinfo["loop"] = False
 
-        _stop_watchers(pinfo)
-
         try:
             process.terminate()
             process.wait(timeout=10)
@@ -548,6 +787,9 @@ def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:
             process.wait()
         except Exception as e:
             logging.error(f"[LIVE:{name}] Stop error: {e}")
+
+        # After FFmpeg has exited, so its last segment and playlist are complete.
+        _stop_watchers(pinfo)
 
         pinfo["status"] = "STOPPED"
 
@@ -594,19 +836,35 @@ def list_active_live_channels() -> list:
     ]
 
 
-def get_live_channel_logs(channel_id: str, tail: int = 100) -> str:
-    """Get last N lines of FFmpeg log. Works for running AND finished channels."""
+def _live_log_path(channel_id: str) -> str:
     pinfo = _live_channels.get(channel_id)
     if pinfo:
-        log_path = pinfo.get("log_path", "")
-    else:
-        log_path = _channel_log_paths.get(channel_id, "")
+        return pinfo.get("log_path", "")
+    path = _channel_log_paths.get(channel_id, "")
+    if path:
+        return path
+    # After a restart the in-memory map is empty: the file name carries the id.
+    import glob
+    found = sorted(glob.glob(os.path.join(_LOGS_DIR, f"*_{channel_id[:8]}_live.log")))
+    return found[-1] if found else ""
 
+
+def get_live_channel_logs(channel_id: str, tail: int = 100, max_bytes: int = 1024 * 1024) -> str:
+    """The last `tail` lines of a channel's FFmpeg log (running or finished). Only the end of
+    the file is read, NUL bytes are dropped, and credentials in URLs are masked: FFmpeg prints
+    the ingest URL, password included, in its own error messages."""
+    log_path = _live_log_path(channel_id)
     if not log_path or not os.path.exists(log_path):
         return ""
     try:
-        with open(log_path, "r", errors="replace") as f:
-            lines = f.readlines()
-        return "".join(lines[-tail:])
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().replace(b"\x00", b"").decode("utf-8", errors="replace")
+        lines = data.splitlines(keepends=True)
+        if size > max_bytes and lines:
+            lines = lines[1:]          # the first line is probably cut
+        return redact("".join(lines[-tail:]))
     except Exception:
         return ""

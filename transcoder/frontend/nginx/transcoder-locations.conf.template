@@ -1,0 +1,155 @@
+# The Transcoder under ${TRANSCODER_BASE_PATH} — locations only, to be included inside a
+# `server { }` block. deploy/install.sh renders it to /etc/nginx/snippets/transcoder.conf.
+#
+# ${TRANSCODER_BACKEND}  the backend as host:port — 127.0.0.1:8020 on the same machine.
+# ${TRANSCODER_WEBROOT}  the directory holding the bundle in ${TRANSCODER_BASE_PATH}/.
+#
+# The backend serves /api with no prefix; each proxy_pass names the backend path, so nginx
+# strips ${TRANSCODER_BASE_PATH} on the way through.
+#
+# Login: every location but ${TRANSCODER_BASE_PATH}/healthz asks the backend first
+# (`auth_request`), and the backend asks the Self Serve portal whether the visitor's `cnamet`
+# login is valid (backend/auth.py; with TRANSCODER_ENV=local it lets everyone in). The
+# subrequest answers:
+#   200  signed in: served, and the user is passed on as X-Transcoder-User;
+#   401  no valid login: a page is redirected to the Self Serve home page the backend names in
+#        X-Login-URL; an API call gets 401 JSON naming it;
+#   403  the portal could not be asked (auth_request accepts only 2xx, 401 and 403): 503,
+#        never let through, never a redirect loop. A backend that does not answer reaches
+#        nginx as 500 and is answered the same way.
+
+# The login check. Only the visitor's cookies go; the request body never does.
+location = ${TRANSCODER_BASE_PATH}/_auth {
+    internal;
+    proxy_pass http://${TRANSCODER_BACKEND}/api/auth/verify;
+    proxy_http_version 1.1;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Cookie $http_cookie;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Original-URI $request_uri;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 15s;
+}
+
+# A page request without a valid login goes to the Self Serve sign-in page.
+location @transcoder_login {
+    add_header Cache-Control "no-store" always;
+    return 302 $tc_login;
+}
+
+# An API call is told where to sign in; a redirect means nothing to fetch().
+location @transcoder_refused {
+    default_type application/json;
+    add_header X-Login-URL $tc_login always;
+    add_header Cache-Control "no-store" always;
+    return 401 '{"detail":"Sign in to Self Serve to use the Transcoder.","login_url":"$tc_login"}';
+}
+
+# The portal, or the backend, could not answer: nobody is let in and nobody is sent in a circle.
+location @transcoder_unverifiable {
+    default_type application/json;
+    add_header Retry-After 30 always;
+    add_header Cache-Control "no-store" always;
+    return 503 '{"detail":"The Self Serve login cannot be checked right now. Try again shortly."}';
+}
+
+# Without the slash -> with it. Redirects carry a path only: behind an ALB that terminates
+# HTTPS, the scheme and port nginx sees are not the ones the browser used.
+location = ${TRANSCODER_BASE_PATH} {
+    absolute_redirect off;
+    return 301 ${TRANSCODER_BASE_PATH}/;
+}
+
+# Liveness of the site itself, answered by nginx alone: the ALB health check.
+location = ${TRANSCODER_BASE_PATH}/healthz {
+    access_log off;
+    default_type text/plain;
+    return 200 "ok\n";
+}
+
+# The backend's health (database, FFmpeg, AV1 encoders, disk) as JSON.
+location = ${TRANSCODER_BASE_PATH}/health {
+    limit_req zone=transcoder_api burst=20 nodelay;
+    auth_request ${TRANSCODER_BASE_PATH}/_auth;
+    auth_request_set $tc_login $upstream_http_x_login_url;
+    error_page 401 = @transcoder_refused;
+    error_page 403 500 = @transcoder_unverifiable;
+    proxy_pass http://${TRANSCODER_BACKEND}/api/health;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 30s;
+}
+
+# Prometheus metrics: for the monitoring network, scraping this instance directly. Anything
+# that came through the load balancer carries X-Forwarded-For and is refused (the ALB rule
+# in docs/INFRA_REQUEST.md blocks it too).
+location = ${TRANSCODER_BASE_PATH}/api/metrics {
+    if ($http_x_forwarded_for) {
+        return 403;
+    }
+    proxy_pass http://${TRANSCODER_BACKEND}/api/metrics;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+}
+
+location ${TRANSCODER_BASE_PATH}/api/ {
+    # deploy/transcoder-http.nginx.conf defines the zone.
+    limit_req zone=transcoder_api burst=40 nodelay;
+    gzip on;
+    gzip_types application/json text/plain;
+    gzip_min_length 1024;
+    auth_request ${TRANSCODER_BASE_PATH}/_auth;
+    auth_request_set $tc_login $upstream_http_x_login_url;
+    auth_request_set $tc_user $upstream_http_x_transcoder_user;
+    error_page 401 = @transcoder_refused;
+    error_page 403 500 = @transcoder_unverifiable;
+    proxy_pass http://${TRANSCODER_BACKEND}/api/;
+    proxy_set_header X-Transcoder-User $tc_user;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix ${TRANSCODER_BASE_PATH};
+
+    # ESAM SCC/MCC XML travels in the start request (capped at ESAM_XML_MAX_KB each); the
+    # backend refuses bodies over MAX_REQUEST_MB as well.
+    client_max_body_size 2m;
+    # Probing an input or reading an HLS master can take a while; the ALB allows 60 s.
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+}
+
+# The pages (/jobs, /vod, /live): each is a full page load of the app, so every visit is
+# checked here. An unknown path is the app, not a 404. Nested locations inherit the check.
+location ${TRANSCODER_BASE_PATH}/ {
+    limit_req zone=transcoder_page burst=60 nodelay;
+    gzip on;
+    gzip_types text/css application/javascript image/svg+xml;
+    gzip_min_length 1024;
+    auth_request ${TRANSCODER_BASE_PATH}/_auth;
+    auth_request_set $tc_login $upstream_http_x_login_url;
+    error_page 401 = @transcoder_login;
+    error_page 403 500 = @transcoder_unverifiable;
+    absolute_redirect off;
+    root ${TRANSCODER_WEBROOT};
+    index index.html;
+    try_files $uri $uri/ ${TRANSCODER_BASE_PATH}/index.html;
+
+    # index.html names the current bundle and is never cached.
+    location = ${TRANSCODER_BASE_PATH}/index.html {
+        add_header Cache-Control "no-cache";
+    }
+    # Built assets carry a content hash in their name.
+    location ~* \.(js|css|png|jpg|jpeg|svg|ico|woff2?)$ {
+        expires 7d;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+}
