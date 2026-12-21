@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from s3_uploader import build_s3_client, effective_s3_location, s3_playback_url
 from live_publisher import LivePublisher, S3Sink, MediaPackageSink, LocalSink
+import live_cues
 from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
 from hls_input import resolve_live_input, should_loop
@@ -372,7 +373,7 @@ def preview_output_args(label: str, preview_path: Optional[str]) -> List[str]:
 
 
 LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
-                    "audio_sample_rate", "audio_channels")
+                    "audio_sample_rate", "audio_channels", "ad_markers")
 
 
 def _needs_probe(cfg: dict) -> bool:
@@ -542,6 +543,9 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         hls_list_size = int(channel_config.get("hls_list_size", 6))
         requested_flags = channel_config.get("hls_flags", "delete_segments+append_list")
         hls_flags = staged_hls_flags(requested_flags)
+        if live_cues.needs_program_date_time(channel_config.get("ad_markers")) and \
+                "program_date_time" not in hls_flags:
+            hls_flags += "+program_date_time"          # EXT-X-DATERANGE needs START-DATE
         if dest == "MEDIAPACKAGE":
             try:
                 target = mediapackage_target(channel_config.get("mediapackage_url", ""))
@@ -586,12 +590,17 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
 
     publisher = None
     s3_client = None
+    cues = None
     if output_type == "HLS":
+        # Every HLS channel has a cue engine, so an operator can insert a break at any time;
+        # with no breaks it adds nothing to the output.
+        cues = live_cues.CueEngine(channel_config.get("ad_markers"),
+                                   log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
         try:
             sink, where = _build_sink(channel_config, dest, name)
             if isinstance(sink, S3Sink):
                 s3_client = sink.client
-            publisher = LivePublisher(output_dir, sink, master_name=f"{master_filename}.m3u8",
+            publisher = LivePublisher(output_dir, sink, master_name=f"{master_filename}.m3u8", tagger=cues,
                                       log=lambda m: logging.warning(f"[LIVE:{name}] {m}")).start()
             logging.info(f"[LIVE:{name}] Publishing to {where} (segments removed here once sent)")
         except Exception as e:
@@ -629,6 +638,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "log_path": log_path,
         "channel_config": channel_config,
         "publisher": publisher,
+        "cues": cues,
         "s3_client": s3_client,
         "started_at": datetime.utcnow().isoformat(),
         "status": "RUNNING",
@@ -916,7 +926,33 @@ def get_live_channel_status(channel_id: str) -> dict:
         "audio_url": pinfo.get("audio_url"),
         "selected_variant": _variant_summary(pinfo.get("selected_variant")),
         "preview": bool(pinfo.get("preview_path")),
+        "ad_markers": pinfo["cues"].status() if pinfo.get("cues") else None,
     }
+
+
+def live_cue(channel_id: str, action: str, duration=None) -> dict:
+    """Operator ad break: action 'out' starts one on the next segment (optionally with a
+    duration, after which it ends by itself), 'in' ends the running one on the next segment."""
+    pinfo = _live_channels.get(channel_id)
+    if not pinfo:
+        return {"success": False, "error": "The channel is not running here.", "code": 404}
+    cues = pinfo.get("cues")
+    if cues is None:
+        return {"success": False, "error": "Ad breaks need an HLS output.", "code": 400}
+    try:
+        if action == "out":
+            b = cues.manual_out(duration)
+            msg = f"Ad break starts on the next segment (event {b.event_id})"
+        elif action == "in":
+            b = cues.manual_in()
+            msg = f"Ad break ends on the next segment (event {b.event_id})"
+        else:
+            return {"success": False, "error": "action must be out or in", "code": 400}
+    except RuntimeError as e:
+        return {"success": False, "error": str(e), "code": 409}
+    name = pinfo["channel_config"].get("name", channel_id)
+    logging.info(f"[LIVE:{name}] {msg}")
+    return {"success": True, "message": msg, "event_id": b.event_id}
 
 
 def _variant_summary(v: Optional[dict]) -> Optional[dict]:

@@ -10,6 +10,7 @@ from typing import Optional
 TS = 188
 PTS_WRAP = 1 << 33
 PTS_HZ = 90000
+PTS_MASK = PTS_WRAP - 1
 _VIDEO_TYPES = {0x01, 0x02, 0x10, 0x1B, 0x24, 0x42, 0xEA}
 
 

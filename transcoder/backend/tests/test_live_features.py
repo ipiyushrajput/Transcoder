@@ -187,3 +187,49 @@ def test_get_live_preview_reports_age(tmp_path, monkeypatch):
     info = lt.get_live_preview("cid")
     assert info["path"] == str(jpg) and 0 <= info["age"] < 5
     assert lt.get_live_preview("missing") is None
+
+
+# ------------------------------------------------------------ ad markers: API (3 + 4) ---
+def test_manual_cue_endpoint(live_client, monkeypatch):
+    client, lr = live_client
+    calls = []
+
+    def fake(cid, action, duration=None):
+        calls.append((cid, action, duration))
+        return {"success": True, "message": "ok", "event_id": 5}
+    monkeypatch.setattr(lr, "live_cue", fake)
+    assert client.post("/api/live/c1/cue", json={"action": "out", "duration": 30}).status_code == 200
+    assert client.post("/api/live/c1/cue", json={"action": "in"}).status_code == 200
+    assert calls == [("c1", "out", 30.0), ("c1", "in", None)]
+    assert client.post("/api/live/c1/cue", json={"action": "out", "duration": 99999}).status_code == 400
+
+
+def test_live_cue_reports_state_errors(monkeypatch):
+    import live_cues
+    eng = live_cues.CueEngine({})
+    monkeypatch.setitem(lt._live_channels, "cue1", {"cues": eng, "channel_config": {"name": "x"}})
+    r = lt.live_cue("cue1", "out", 30)
+    assert not r["success"] and r["code"] == 409                 # no output yet
+    eng.tags("a", {"pts": 0, "duration": 4.0})
+    assert lt.live_cue("cue1", "out", 30)["success"]
+    assert lt.live_cue("cue1", "out", 30)["code"] == 409          # already in a break
+    assert lt.live_cue("missing", "in")["code"] == 404
+
+
+def test_start_refuses_bad_ad_marker_settings(monkeypatch):
+    import routes.live_routes as lr
+    payload = {"name": "x", "input_url": "https://cdn.example.com/a.m3u8", "input_type": "HLS",
+               "output_type": "HLS", "output_destination": "S3", "s3_bucket": "b",
+               "variants": [{"width": 640, "height": 360, "video_codec": "libx264", "video_bitrate": 800000,
+                             "framerate": "25", "gop": 50, "audio_codec": "aac", "audio_bitrate": 96000}],
+               "ad_markers": {"insertion": {"enabled": True, "interval": 20, "duration": 25}}}
+    monkeypatch.setattr(lr, "check_job_urls", lambda d: None)
+    monkeypatch.setattr(lr, "check_s3_destination", lambda d: None)
+    monkeypatch.setattr(lr, "ensure_free_space", lambda: None)
+    import dataclasses
+    settings = dataclasses.replace(lr.get_settings(), allowed_live_destinations=["S3"])
+    monkeypatch.setattr(lr, "get_settings", lambda: settings)
+    err, code = lr._validate_channel_request(dict(payload))
+    assert code == 400 and "shorter" in err
+    payload["ad_markers"]["insertion"]["duration"] = 10
+    assert lr._validate_channel_request(dict(payload)) == (None, None)

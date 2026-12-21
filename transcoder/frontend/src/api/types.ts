@@ -251,8 +251,8 @@ export interface LiveOutputForm {
 
 export type VodFormPayload = { name: string; variants: Variant[] } & VodInputForm & VodOutputForm &
   EsamForm & EncodeOptions & VodExtras
-export type LiveFormPayload = { name: string; variants: Variant[] } & LiveInputForm & LiveOutputForm &
-  EncodeOptions
+export type LiveFormPayload = { name: string; variants: Variant[]; ad_markers?: import('../lib/adMarkers').AdMarkers } &
+  LiveInputForm & LiveOutputForm & EncodeOptions
 
 export interface VodPrefill {
   mode: 'clone'
@@ -273,6 +273,7 @@ export interface LivePrefill {
   output: LiveOutputForm
   variants: Variant[]
   options: EncodeOptions
+  adMarkers: import('../lib/adMarkers').AdMarkers
 }
 
 /** What Validate found in the input, for "Follow source (…)" hints in the form. */
@@ -284,4 +285,23 @@ export interface SourceInfo {
   pixFmt?: string
   sampleRate?: number
   channels?: number
+}
+
+/** GET /live/status/<id> for a channel running in this process. */
+export interface LiveStatus {
+  channel_id: string
+  status: string
+  started_at?: string
+  restart_count?: number
+  source_url?: string
+  audio_url?: string | null
+  selected_variant?: { resolution?: string | null; bandwidth?: number | null; frame_rate?: string | null; codecs?: string | null } | null
+  ad_markers?: {
+    input: string
+    insertion: boolean
+    in_break: boolean
+    break: { event_id: number; source: string; duration: number | null } | null
+    next_scheduled_in_s: number | null
+    breaks_seen: number
+  } | null
 }

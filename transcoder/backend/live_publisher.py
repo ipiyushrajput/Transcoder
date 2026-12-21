@@ -349,12 +349,9 @@ class LivePublisher:
                 # not there yet. Either way the playlist is cut before it.
                 break
             info = {"variant": variant, "uri": seg.uri, "path": path, "duration": seg.duration,
-                    "seq": seg.seq, "pts": ts_pts.first_pts(path)}
-            if self.segment_hook:
-                try:
-                    self.segment_hook(info)
-                except Exception as e:
-                    self.log(f"Segment hook failed on {seg.uri}: {e}")
+                    "seq": seg.seq, "pts": ts_pts.first_pts(path),
+                    "pdt": next((ln.split(":", 1)[1] for ln in seg.pre
+                                 if ln.startswith("#EXT-X-PROGRAM-DATE-TIME:")), None)}
             if self.tagger is not None:
                 # Decided once, when the segment is published: its markers never change after.
                 try:
@@ -362,10 +359,17 @@ class LivePublisher:
                 except Exception as e:
                     self.log(f"Ad marker tagging failed on {seg.uri}: {e}")
                     info["tags"] = []
+            if self.segment_hook:
+                # After tagging: the hook may write the same breaks into the segment (in-band).
+                try:
+                    self.segment_hook(info)
+                except Exception as e:
+                    self.log(f"Segment hook failed on {seg.uri}: {e}")
             ok = self._send_file(seg.uri, path)
             if not ok:
                 break                     # keep it on disk; the next pass tries again
             info.pop("path", None)
+            info.pop("scte35", None)
             published[seg.uri] = info
             order.append(seg.uri)
             self.published_segments += 1

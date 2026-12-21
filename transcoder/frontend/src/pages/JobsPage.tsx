@@ -14,6 +14,8 @@ import type { Job, JobDetail, JobStatus, JobType } from '../api/types'
 import { PageBody, PageHeader } from '../components/layout/PageHeader'
 import { Modal } from '../components/Modal'
 import { LivePreview } from '../components/LivePreview'
+import { LiveAdControls } from '../components/LiveAdControls'
+import { describeAdMarkers } from '../lib/adMarkers'
 import {
   Card,
   CopyButton,
@@ -418,6 +420,12 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           <div className="max-w-xl"><LivePreview channelId={job.job_id} /></div>
         </section>
       )}
+      {job.type === 'LIVE' && job.status === 'RUNNING' && job.output_type === 'HLS' && (
+        <section className="border-t border-surface-line pt-3">
+          <h3 className="mb-1.5 text-card text-ink">Ad breaks</h3>
+          <LiveAdControls channelId={job.job_id} />
+        </section>
+      )}
       <Section title="Job">
         <Row label="Type" value={job.type} />
         {job.type === 'VOD' && <Row label="Stage" value={job.stage ? stageLabel(job.stage) : null} />}
@@ -466,6 +474,9 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           <Row label="Colour tags" value={job.options.color} />
           <Row label="Audio sample rate" value={job.options.audio_sample_rate} />
           <Row label="Audio channels" value={job.options.audio_channels} />
+          {job.type === 'LIVE' && (job.options as Record<string, unknown>).ad_markers != null && (
+            <Row label="Ad markers" value={describeAdMarkers((job.options as Record<string, unknown>).ad_markers)} />
+          )}
           {job.type === 'VOD' && (
             <>
               <Row label="Loudness" value={job.options.loudnorm_enabled

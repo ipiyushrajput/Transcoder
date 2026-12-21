@@ -8,6 +8,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { EncodeOptions, LiveInputForm, LiveOutputForm, SourceInfo, Variant } from '../api/types'
 import { EncodingOptions } from '../components/EncodingOptions'
+import { AdMarkersCard } from '../components/AdMarkersCard'
+import { AD_DEFAULTS, adMarkersProblems, type AdMarkers } from '../lib/adMarkers'
 import { CollapsibleCard } from '../components/CollapsibleCard'
 import { InputUrlField } from '../components/InputUrlField'
 import { PageBody, PageHeader } from '../components/layout/PageHeader'
@@ -32,13 +34,14 @@ import {
 
 const DEST_LABEL: Record<string, string> = { LOCAL: 'Server directory', S3: 'Amazon S3', MEDIAPACKAGE: 'MediaPackage' }
 
-type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length', string>>
+type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers', string>>
 
 export function LivePage() {
   const [input, setInput] = useState<LiveInputForm>(LIVE_DEFAULT_INPUT)
   const [output, setOutput] = useState<LiveOutputForm>(LIVE_DEFAULT_OUTPUT)
   const [variants, setVariants] = useState<Variant[]>([])
   const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
+  const [adMarkers, setAdMarkers] = useState<AdMarkers>(AD_DEFAULTS)
   const [source, setSource] = useState<SourceInfo | null>(null)
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
@@ -49,7 +52,7 @@ export function LivePage() {
   const [loading, setLoading] = useState(false)
   const [saved, setSaved] = useState(false)
 
-  const current = JSON.stringify([input, output, variants, options])
+  const current = JSON.stringify([input, output, variants, options, adMarkers])
   const baseline = useRef(current)
   const dirty = !saved && current !== baseline.current
   useEffect(() => guardUnsaved(dirty), [dirty])
@@ -68,7 +71,8 @@ export function LivePage() {
         setOutput(p.output)
         setVariants(p.variants)
         setOptions(p.options)
-        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options])
+        setAdMarkers(p.adMarkers)
+        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers])
         if (p.mode === 'edit' && p.jobId) {
           setEdit({ jobId: p.jobId, wasRunning: p.wasRunning, passwordSet: p.passwordSet })
         } else {
@@ -85,15 +89,17 @@ export function LivePage() {
     setOutput(LIVE_DEFAULT_OUTPUT)
     setVariants([])
     setOptions(DEFAULT_ENCODE_OPTIONS)
+    setAdMarkers(AD_DEFAULTS)
     setSource(null)
     setErrors({})
     setSubmitError('')
     setEdit(null)
     setCloneNote('')
-    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS])
+    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS])
     window.history.replaceState(null, '', window.location.pathname)
   }
 
+  const adProblems = adMarkersProblems(adMarkers)
   const validate = (): boolean => {
     const e: Errors = {}
     if (!input.channel_name.trim()) e.channel_name = 'Channel name is required'
@@ -103,6 +109,7 @@ export function LivePage() {
     if (output.output_type === 'HLS' && output.output_destination === 'MEDIAPACKAGE' && !output.mediapackage_url.trim())
       e.mediapackage_url = 'MediaPackage ingest URL is required'
     if (!(output.segment_length >= 1)) e.segment_length = 'At least 1 second'
+    if (output.output_type === 'HLS' && adProblems.length) e.ad_markers = adProblems[0]
     setErrors(e)
     return Object.keys(e).length === 0
   }
@@ -116,6 +123,7 @@ export function LivePage() {
       ...input,
       ...output,
       ...options,
+      ...(output.output_type === 'HLS' ? { ad_markers: adMarkers } : {}),
       variants,
     }
     try {
@@ -309,6 +317,8 @@ export function LivePage() {
             source={source} segmentLength={output.segment_length} />
           <EncodingOptions value={options} onChange={setOptions} source={source} />
         </CollapsibleCard>
+
+        <AdMarkersCard step={4} value={adMarkers} onChange={setAdMarkers} disabled={!isHls} problems={adProblems} />
       </PageBody>
 
     </>

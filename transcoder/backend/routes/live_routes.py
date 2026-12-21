@@ -7,7 +7,7 @@ from database import get_db, close_db, Job, JobVariant
 from routes.vod_routes import _variant_row
 from input_validator import validate_input_url, parse_probe_info
 from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
-                             list_active_live_channels, get_live_preview, LIVE_OPTION_KEYS)
+                             list_active_live_channels, get_live_preview, live_cue, LIVE_OPTION_KEYS)
 import json
 from config import get_settings
 from safety import check_job_urls, check_s3_destination, confine_output_path, ensure_free_space, UnsafeRequest
@@ -172,6 +172,12 @@ def _validate_channel_request(data: dict):
     av1_error = validate_av1_variants(data.get("variants", []))
     if av1_error:
         return av1_error, 400
+    import live_cues
+    if (data.get("output_type") or "HLS").upper() != "HLS" and data.get("ad_markers"):
+        data.pop("ad_markers", None)          # an RTMP re-stream is a straight copy
+    ad_error = live_cues.problem(data.get("ad_markers"))
+    if ad_error:
+        return ad_error, 400
     url_error = check_job_urls(data)
     if url_error:
         return url_error, 400
@@ -274,6 +280,24 @@ def channel_preview(channel_id):
     resp.headers["X-Preview-Age"] = f"{info['age']:.1f}"
     resp.headers["Access-Control-Expose-Headers"] = "X-Preview-Age"
     return resp
+
+
+@live_bp.route("/<channel_id>/cue", methods=["POST"])
+def channel_cue(channel_id):
+    """Start ({"action": "out", "duration": 60}) or end ({"action": "in"}) an ad break now."""
+    from routes.vod_routes import _is_num
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    action = str(data.get("action") or "").lower()
+    duration = data.get("duration")
+    if duration in ("", 0, "0"):
+        duration = None
+    if duration is not None and (not _is_num(duration) or not 1 <= float(duration) <= 3600):
+        return jsonify({"error": "duration must be 1 to 3600 seconds (or empty to end it by hand)"}), 400
+    result = live_cue(channel_id, action, float(duration) if duration is not None else None)
+    if not result["success"]:
+        return jsonify({"error": result["error"]}), result.get("code", 400)
+    return jsonify({"message": result["message"], "event_id": result["event_id"]}), 200
 
 
 @live_bp.route("/status/<channel_id>", methods=["GET"])

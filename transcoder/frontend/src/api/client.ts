@@ -13,6 +13,7 @@ import type {
   JobDetail,
   JobsPage,
   LiveFormPayload,
+  LiveStatus,
   StartResult,
   Templates,
   ValidationResult,
@@ -125,6 +126,11 @@ export const api = {
   updateLive: (payload: LiveFormPayload & { channel_id: string; auto_start?: boolean }) =>
     post<StartResult & { was_running: boolean }>('/live/update', payload),
   stopLive: (channelId: string) => post<{ message: string }>('/live/stop', { channel_id: channelId }),
+  liveStatus: (channelId: string) => request<LiveStatus>(`/live/status/${encodeURIComponent(channelId)}`),
+  /** Starts ('out') or ends ('in') an ad break on the next segment. */
+  liveCue: (channelId: string, action: 'out' | 'in', duration?: number) =>
+    post<{ message: string; event_id: number }>(`/live/${encodeURIComponent(channelId)}/cue`,
+      duration ? { action, duration } : { action }),
 }
 
 export type { Job }
