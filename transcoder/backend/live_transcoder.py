@@ -30,6 +30,8 @@ _MIN_HEALTHY_RUN_SECONDS = 5.0
 _MAX_CONSECUTIVE_FAST_RESTARTS = 5
 _RESTART_BACKOFF_SECONDS = 2.0
 
+PREVIEW_FILE = "preview.jpg"
+
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _LOGS_DIR = str(get_settings().log_dir)
 # Created lazily (at job start): an unwritable directory must not stop the API from
@@ -104,6 +106,10 @@ def build_live_hls_command(
     loop_input: bool = False,
     remote: Optional[dict] = None,
     resolved: Optional[dict] = None,
+    audio_url: Optional[str] = None,
+    preview_path: Optional[str] = None,
+    preview_height: int = 270,
+    preview_interval: float = 2.0,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
 
@@ -121,27 +127,46 @@ def build_live_hls_command(
     (-stream_loop -1), so the live output keeps running indefinitely. Callers
     decide whether looping applies (see hls_input.should_loop); this builder
     just emits the flag.
+
+    `audio_url` is a second input for the sound: an ABR master whose top variant names a
+    separate audio rendition (EXT-X-MEDIA TYPE=AUDIO) carries no audio in the video playlist.
+
+    `preview_path` adds a thumbnail of the input picture (before deinterlace and scaling),
+    rewritten every `preview_interval` seconds from the same decode: no second connection
+    to the input, a few kilobytes on disk.
     """
     num = len(variants)
     has_audio = True if resolved is None else bool(resolved.get("has_audio"))
+    if audio_url:
+        has_audio = True
+    audio_in = "1:a" if audio_url else "0:a"
+    outs = num + (1 if preview_path else 0)
+    split_labels = "".join(f"[v{i}]" for i in range(num)) + ("[vprev]" if preview_path else "")
 
     if resolved is not None:
         deint = f"{media.YADIF}," if resolved.get("deinterlace") else ""
-        filter_parts = [f"[0:v]{deint}split={num}{''.join(f'[v{i}]' for i in range(num))}"]
+        if preview_path:
+            # The preview shows the input as it arrives, so it branches off before deinterlace.
+            filter_parts = [f"[0:v]split=2[vin][vprev]", f"[vin]{deint}split={num}"
+                            + "".join(f"[v{i}]" for i in range(num))]
+        else:
+            filter_parts = [f"[0:v]{deint}split={num}{split_labels}"]
         for i, v in enumerate(variants):
             filter_parts.append(
                 f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}[v{i}out]")
     else:
-        filter_parts = [f"[0:v]split={num}{''.join(f'[v{i}]' for i in range(num))}"]
+        filter_parts = [f"[0:v]split={outs}{split_labels}"]
         for i, v in enumerate(variants):
             w, h = v["width"], v["height"]
             filter_parts.append(
                 f"[v{i}]scale=w={w}:h={h}:force_original_aspect_ratio=decrease,"
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[v{i}out]"
             )
+    if preview_path:
+        filter_parts.append(preview_filter("[vprev]", "[vprevout]", preview_height, preview_interval))
     if has_audio:
         filter_parts.append(
-            f"[0:a]asplit={num}{''.join(f'[a{i}out]' for i in range(num))}"
+            f"[{audio_in}]asplit={num}{''.join(f'[a{i}out]' for i in range(num))}"
         )
     filter_complex = "; ".join(filter_parts)
 
@@ -167,6 +192,11 @@ def build_live_hls_command(
         cmd.extend(["-stream_loop", "-1"])
 
     cmd.extend(["-i", input_url])
+    if audio_url:
+        cmd.extend(["-re"])
+        if loop_input:
+            cmd.extend(["-stream_loop", "-1"])
+        cmd.extend(["-i", audio_url])
     cmd.extend(["-filter_complex", filter_complex])
 
     audio_opts = (resolved or {}).get("audio") or {}
@@ -283,7 +313,7 @@ def build_live_hls_command(
                 "-hls_segment_filename", f"{base}/{stem}_%v_%05d.ts",
             ])
         cmd.append(f"{base}/{stem}_%v.m3u8")
-        return cmd
+        return cmd + preview_output_args("[vprevout]", preview_path)
 
     # AV1 cannot be carried in MPEG-TS: switch the whole output to fragmented
     # MP4 (CMAF) when any variant is AV1. fMP4 is valid for AVC/HEVC too, so a
@@ -322,7 +352,23 @@ def build_live_hls_command(
         ])
 
     cmd.append(variant_playlist)
-    return cmd
+    return cmd + preview_output_args("[vprevout]", preview_path)
+
+
+def preview_filter(src: str, dst: str, height: int = 270, interval: float = 2.0) -> str:
+    """One small frame every `interval` seconds, scaled to `height` lines (even width)."""
+    interval = min(max(float(interval or 2.0), 0.5), 10.0)
+    height = int(height or 270) // 2 * 2 or 270
+    return f"{src}fps=1/{interval:g},scale=-2:{height}:flags=fast_bilinear,format=yuvj420p{dst}"
+
+
+def preview_output_args(label: str, preview_path: Optional[str]) -> List[str]:
+    """A JPEG rewritten in place (atomically: written to a temp name, then renamed), so a
+    reader never sees half a picture."""
+    if not preview_path:
+        return []
+    return ["-map", label, "-an", "-sn", "-dn", "-c:v", "mjpeg", "-q:v", "6",
+            "-f", "image2", "-update", "1", "-atomic_writing", "1", preview_path]
 
 
 LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
@@ -341,7 +387,8 @@ def _needs_probe(cfg: dict) -> bool:
     return False
 
 
-def resolve_live_params(cfg: dict, source_url: str, log=logging.info) -> dict:
+def resolve_live_params(cfg: dict, source_url: str, log=logging.info,
+                        audio_url: Optional[str] = None) -> dict:
     """Probe the input and resolve every follow-source value for the live command.
 
     Raises media.ResolveError when a value that must follow the source cannot be read.
@@ -363,6 +410,18 @@ def resolve_live_params(cfg: dict, source_url: str, log=logging.info) -> dict:
         log(f"Input probe failed ({e}); using the ladder's fixed values.")
         probe = {"has_video": True, "has_audio": True, "fps": None, "bit_depth": 8,
                  "color_range": "tv", "is_interlaced": None}
+    if audio_url:
+        # The video playlist has no sound: the audio rendition is its own input.
+        probe = dict(probe, has_audio=True)
+        try:
+            aprobe = media.probe_media(audio_url)
+            for k in ("audio_codec", "audio_sample_rate", "audio_channels", "audio_layout"):
+                if aprobe.get(k):
+                    probe[k] = aprobe[k]
+            log(f"Audio rendition: {aprobe.get('audio_codec')} {aprobe.get('audio_sample_rate')} Hz, "
+                f"{aprobe.get('audio_channels')} ch")
+        except media.ResolveError as e:
+            log(f"Audio rendition probe failed ({e}); using the fixed audio values.")
     variants = [dict(v) for v in cfg.get("variants") or []]
     rungs = media.resolve_variants(variants, opts, probe, seg)
     return {"rungs": rungs, "audio": media.resolve_audio(opts, probe, variants),
@@ -376,17 +435,26 @@ def build_live_rtmp_passthrough_command(
     rtmp_output_url: str,
     ffmpeg_path: str = "ffmpeg",
     loop_input: bool = False,
+    preview_path: Optional[str] = None,
+    preview_height: int = 270,
+    preview_interval: float = 2.0,
 ) -> List[str]:
-    """Simple RTMP passthrough / re-stream command."""
+    """Simple RTMP passthrough / re-stream command. With `preview_path`, the video is also
+    decoded for the thumbnail (the re-stream itself stays a copy)."""
     cmd = [ffmpeg_path, "-y", "-hide_banner", "-re"]
     if loop_input:
         cmd.extend(["-fflags", "+genpts", "-stream_loop", "-1"])
     cmd.extend([
         "-i", input_url,
+        "-map", "0:v?", "-map", "0:a?",
         "-c", "copy",
         "-f", "flv",
         rtmp_output_url,
     ])
+    if preview_path:
+        cmd.extend(["-filter_complex",
+                    preview_filter("[0:v]", "[vprevout]", preview_height, preview_interval)])
+        cmd.extend(preview_output_args("[vprevout]", preview_path))
     return cmd
 
 
@@ -454,6 +522,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         logging.info(f"[LIVE:{name}] ABR master resolved -> {sel.get('resolution')} "
                      f"({sel.get('bandwidth')} bps): {resolution['url']}")
     source_url = resolution.get("url") or input_url
+    audio_url = resolution.get("audio_url")
+    preview_path = os.path.join(tmp_dir, PREVIEW_FILE)
 
     # Looping only applies to a source that actually ends.
     loop_requested = bool(channel_config.get("loop_input", False))
@@ -471,7 +541,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": "RTMP output URL required"}
         ffmpeg_cmd = build_live_rtmp_passthrough_command(
-            source_url, rtmp_url, ffmpeg_path, loop_input=loop_active)
+            source_url, rtmp_url, ffmpeg_path, loop_input=loop_active, preview_path=preview_path)
     else:
         hls_list_size = int(channel_config.get("hls_list_size", 6))
         hls_flags = channel_config.get("hls_flags", "delete_segments+append_list")
@@ -490,7 +560,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             hls_flags = "+".join(f for f in hls_flags.split("+") if f and f != "delete_segments") or "append_list"
         try:
             resolved = resolve_live_params(channel_config, source_url,
-                                           log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+                                           log=lambda m: logging.info(f"[LIVE:{name}] {m}"),
+                                           audio_url=audio_url)
         except (media.ResolveError, ValueError) as e:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": str(e)}
@@ -511,6 +582,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             input_type=input_type,
             loop_input=loop_active,
             remote=remote,
+            audio_url=audio_url,
+            preview_path=preview_path,
         )
 
     safe_name = _sanitize_filename(name)
@@ -581,6 +654,9 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "restart_count": 0,
         "manual_stop": False,
         "source_url": source_url,
+        "audio_url": audio_url,
+        "selected_variant": resolution.get("selected_variant"),
+        "preview_path": preview_path,
     }
 
     if db_update_callback:
@@ -824,7 +900,29 @@ def get_live_channel_status(channel_id: str) -> dict:
         "loop_requested": pinfo.get("loop_requested", False),
         "restart_count": pinfo.get("restart_count", 0),
         "source_url": pinfo.get("source_url"),
+        "audio_url": pinfo.get("audio_url"),
+        "selected_variant": _variant_summary(pinfo.get("selected_variant")),
+        "preview": bool(pinfo.get("preview_path")),
     }
+
+
+def _variant_summary(v: Optional[dict]) -> Optional[dict]:
+    if not v:
+        return None
+    return {k: v.get(k) for k in ("resolution", "bandwidth", "frame_rate", "codecs")}
+
+
+def get_live_preview(channel_id: str) -> Optional[dict]:
+    """The latest input thumbnail of a running channel: {'path', 'age'} or None."""
+    pinfo = _live_channels.get(channel_id)
+    path = (pinfo or {}).get("preview_path")
+    if not path:
+        return None
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    return {"path": path, "age": max(0.0, time.time() - mtime)}
 
 
 def list_active_live_channels() -> list:

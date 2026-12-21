@@ -13,6 +13,7 @@ import { api } from '../api/client'
 import type { Job, JobDetail, JobStatus, JobType } from '../api/types'
 import { PageBody, PageHeader } from '../components/layout/PageHeader'
 import { Modal } from '../components/Modal'
+import { LivePreview } from '../components/LivePreview'
 import {
   Card,
   CopyButton,
@@ -410,6 +411,12 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           <p className="label mb-1">Error</p>
           <pre className="evidence max-h-48 overflow-auto whitespace-pre-wrap text-pink-600">{job.error_message.slice(-2000)}</pre>
         </div>
+      )}
+      {job.type === 'LIVE' && job.status === 'RUNNING' && (
+        <section>
+          <h3 className="mb-1.5 text-card text-ink">Input preview</h3>
+          <div className="max-w-xl"><LivePreview channelId={job.job_id} /></div>
+        </section>
       )}
       <Section title="Job">
         <Row label="Type" value={job.type} />

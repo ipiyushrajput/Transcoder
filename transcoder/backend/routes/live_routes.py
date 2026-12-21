@@ -7,7 +7,7 @@ from database import get_db, close_db, Job, JobVariant
 from routes.vod_routes import _variant_row
 from input_validator import validate_input_url, parse_probe_info
 from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
-                             list_active_live_channels, LIVE_OPTION_KEYS)
+                             list_active_live_channels, get_live_preview, LIVE_OPTION_KEYS)
 import json
 from config import get_settings
 from safety import check_job_urls, check_s3_destination, confine_output_path, ensure_free_space, UnsafeRequest
@@ -252,6 +252,28 @@ def stop_channel():
         return jsonify({"error": result.get("error", "Failed to stop channel")}), 400
 
     return jsonify({"message": result["message"], "channel_id": channel_id}), 200
+
+
+@live_bp.route("/<channel_id>/preview.jpg", methods=["GET"])
+def channel_preview(channel_id):
+    """The input thumbnail of a running channel. Never cached: the file is rewritten every
+    couple of seconds. X-Preview-Age says how old the frame is (a stalled input stops
+    updating it)."""
+    from flask import send_file
+    info = get_live_preview(channel_id)
+    if not info:
+        return jsonify({"error": "No preview: the channel is not running here yet."}), 404
+    try:
+        with open(info["path"], "rb") as f:
+            data = f.read(2 * 1024 * 1024)
+    except OSError:
+        return jsonify({"error": "No preview frame yet."}), 404
+    import io
+    resp = send_file(io.BytesIO(data), mimetype="image/jpeg", max_age=0)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Preview-Age"] = f"{info['age']:.1f}"
+    resp.headers["Access-Control-Expose-Headers"] = "X-Preview-Age"
+    return resp
 
 
 @live_bp.route("/status/<channel_id>", methods=["GET"])

@@ -145,6 +145,10 @@ def parse_master_playlist(text: str, base_url: str = "") -> List[dict]:
             continue
 
         width, height = _parse_resolution(attrs.get("RESOLUTION", ""))
+        try:
+            frame_rate_num = float(attrs.get("FRAME-RATE") or 0)
+        except ValueError:
+            frame_rate_num = 0.0
         variants.append({
             "url": urljoin(base_url, uri) if base_url else uri,
             "uri": uri,
@@ -155,20 +159,63 @@ def parse_master_playlist(text: str, base_url: str = "") -> List[dict]:
             "resolution": f"{width}x{height}" if width and height else None,
             "codecs": attrs.get("CODECS"),
             "frame_rate": attrs.get("FRAME-RATE"),
+            "frame_rate_num": frame_rate_num,
+            "audio_group": attrs.get("AUDIO"),
+            "subtitles_group": attrs.get("SUBTITLES"),
+            "cc_group": attrs.get("CLOSED-CAPTIONS"),
         })
         i = j + 1
 
     return variants
 
 
+def parse_media_renditions(text: str, base_url: str = "") -> List[dict]:
+    """The master's #EXT-X-MEDIA renditions (alternate audio, subtitles, captions)."""
+    out: List[dict] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("#EXT-X-MEDIA:"):
+            continue
+        a = _parse_attributes(line.split(":", 1)[1])
+        uri = a.get("URI")
+        out.append({
+            "type": (a.get("TYPE") or "").upper(),
+            "group_id": a.get("GROUP-ID"),
+            "name": a.get("NAME"),
+            "language": a.get("LANGUAGE"),
+            "default": (a.get("DEFAULT") or "").upper() == "YES",
+            "autoselect": (a.get("AUTOSELECT") or "").upper() == "YES",
+            "channels": a.get("CHANNELS"),
+            "instream_id": a.get("INSTREAM-ID"),
+            "uri": uri,
+            "url": (urljoin(base_url, uri) if base_url else uri) if uri else None,
+        })
+    return out
+
+
+def select_audio_rendition(renditions: List[dict], group_id: Optional[str]) -> Optional[dict]:
+    """The separate audio playlist that goes with the chosen variant, or None when the
+    variant carries its own audio (no group, or a group member without a URI).
+
+    Preference: DEFAULT=YES, then AUTOSELECT=YES, then the first listed."""
+    if not group_id:
+        return None
+    members = [r for r in renditions or [] if r["type"] == "AUDIO" and r.get("group_id") == group_id]
+    if not members:
+        return None
+    pick = (next((r for r in members if r["default"]), None)
+            or next((r for r in members if r["autoselect"]), None) or members[0])
+    return pick if pick.get("url") else None
+
+
 def _variant_rank(v: dict) -> tuple:
-    """Sort key: resolution area first, then bandwidth. Variants without a
+    """Sort key: resolution area first, then frame rate, then bandwidth. Variants without a
     RESOLUTION rank below every variant that has one."""
     width, height = v.get("width"), v.get("height")
     area = (width or 0) * (height or 0)
     has_res = 1 if area > 0 else 0
     bandwidth = v.get("bandwidth") or v.get("average_bandwidth") or 0
-    return (has_res, area, bandwidth)
+    return (has_res, area, v.get("frame_rate_num") or 0.0, bandwidth)
 
 
 def select_best_variant(variants: List[dict]) -> Optional[dict]:
@@ -238,6 +285,8 @@ def resolve_live_input(url: str,
       selected_variant   the chosen variant dict (None when not a master)
       variants           all parsed variants (empty when not a master)
       finite             True/False/None (None = unknown)
+      audio_url          separate audio rendition of the chosen variant (None = muxed in)
+      audio_rendition    that rendition's attributes (language, name, ...)
       warnings           list[str] of non-fatal notes
       error              str or None
     """
@@ -249,6 +298,8 @@ def resolve_live_input(url: str,
         "selected_variant": None,
         "variants": [],
         "finite": None,
+        "audio_url": None,
+        "audio_rendition": None,
         "warnings": [],
         "error": None,
     }
@@ -310,8 +361,25 @@ def resolve_live_input(url: str,
             result["refused"] = True
             return result
 
+    # Alternate audio: a variant that names an AUDIO group whose member has a URI carries no
+    # sound of its own. Reading only the video playlist would give a silent channel.
+    audio = select_audio_rendition(parse_media_renditions(text, final_url), best.get("audio_group"))
+    if audio is not None and guard is not None:
+        try:
+            guard(audio["url"])
+        except Exception as e:
+            result["error"] = f"The audio rendition URL was refused: {e}"
+            result["refused"] = True
+            return result
+
     result["selected_variant"] = best
     result["url"] = best["url"]
+    if audio is not None:
+        result["audio_url"] = audio["url"]
+        result["audio_rendition"] = audio
+        result["warnings"].append(
+            f"Audio comes from a separate rendition: {audio.get('name') or audio['url']}"
+            + (f" ({audio['language']})" if audio.get("language") else ""))
 
     if len(variants) > 1:
         result["warnings"].append(
