@@ -10,8 +10,8 @@ from datetime import datetime
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
-from s3_uploader import (build_s3_client, start_live_upload_watcher, effective_s3_location,
-                         s3_playback_url)
+from s3_uploader import build_s3_client, effective_s3_location, s3_playback_url
+from live_publisher import LivePublisher, S3Sink, MediaPackageSink, LocalSink
 from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
 from hls_input import resolve_live_input, should_loop
@@ -479,19 +479,15 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     work_root.mkdir(parents=True, exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_", dir=str(work_root))
 
-    # Where segments go:
-    #   LOCAL        -> the channel's directory (under TRANSCODER_OUTPUT_ROOT on a server);
-    #   S3           -> a staging directory in the work dir; each segment is uploaded and
-    #                   deleted as soon as it is complete, the directory removed on stop;
-    #   MEDIAPACKAGE -> pushed straight to the ingest URL with HTTP PUT; nothing on disk.
+    # FFmpeg writes every HLS output into the staging directory; the live publisher sends
+    # each segment and playlist on to the destination and deletes it here:
+    #   S3           -> the bucket (instance role);
+    #   MEDIAPACKAGE -> the ingest URL, HTTP PUT with digest auth;
+    #   LOCAL        -> the channel's folder (under TRANSCODER_OUTPUT_ROOT on a server).
+    # So ad markers can be written into the playlists (and SCTE-35 into the segments) on
+    # the way out, and only a few seconds of output are ever on this disk.
     dest = channel_config.get("output_destination", "LOCAL").upper()
-    _local_path = channel_config.get("local_path", "").strip()
-    if dest == "LOCAL" and _local_path:
-        output_dir = _local_path
-    elif dest == "MEDIAPACKAGE":
-        output_dir = tmp_dir          # only FFmpeg's working directory; it writes nothing here
-    else:
-        output_dir = os.path.join(tmp_dir, "hls")
+    output_dir = os.path.join(tmp_dir, "hls")
     os.makedirs(output_dir, exist_ok=True)
 
     input_url = channel_config["input_url"]
@@ -544,20 +540,16 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             source_url, rtmp_url, ffmpeg_path, loop_input=loop_active, preview_path=preview_path)
     else:
         hls_list_size = int(channel_config.get("hls_list_size", 6))
-        hls_flags = channel_config.get("hls_flags", "delete_segments+append_list")
-        remote = None
-        if dest == "S3":
-            hls_flags = staged_hls_flags(hls_flags)
-        elif dest == "MEDIAPACKAGE":
+        requested_flags = channel_config.get("hls_flags", "delete_segments+append_list")
+        hls_flags = staged_hls_flags(requested_flags)
+        if dest == "MEDIAPACKAGE":
             try:
-                remote = mediapackage_target(channel_config.get("mediapackage_url", ""),
-                                             channel_config.get("mediapackage_user", ""),
-                                             channel_config.get("mediapackage_password", ""))
+                target = mediapackage_target(channel_config.get("mediapackage_url", ""))
             except ValueError as e:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 return {"success": False, "error": str(e)}
-            # MediaPackage keeps its own window; there is nothing local to delete.
-            hls_flags = "+".join(f for f in hls_flags.split("+") if f and f != "delete_segments") or "append_list"
+            # The ingest URL names the channel's master playlist (…/channel).
+            master_filename = target["stem"]
         try:
             resolved = resolve_live_params(channel_config, source_url,
                                            log=lambda m: logging.info(f"[LIVE:{name}] {m}"),
@@ -581,7 +573,6 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             ffmpeg_path=ffmpeg_path,
             input_type=input_type,
             loop_input=loop_active,
-            remote=remote,
             audio_url=audio_url,
             preview_path=preview_path,
         )
@@ -593,28 +584,27 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     logging.info(f"[LIVE:{name}] FFmpeg cmd: {redact(' '.join(ffmpeg_cmd))}")
     logging.info(f"[LIVE:{name}] FFmpeg log: {log_path}")
 
-    # Start S3 watcher
-    observer = handler = periodic = None
+    publisher = None
     s3_client = None
-    if dest == "S3" and output_type == "HLS":
-        bucket, s3_prefix = effective_s3_location(channel_config, name)
+    if output_type == "HLS":
         try:
-            s3_client = build_s3_client()
-            observer, handler, periodic = start_live_upload_watcher(
-                output_dir, bucket, s3_prefix, s3_client, delete_after_upload=True)
-            logging.info(f"[LIVE:{name}] Uploading to s3://{bucket}/{s3_prefix} "
-                         f"(segments deleted locally once uploaded)")
+            sink, where = _build_sink(channel_config, dest, name)
+            if isinstance(sink, S3Sink):
+                s3_client = sink.client
+            publisher = LivePublisher(output_dir, sink, master_name=f"{master_filename}.m3u8",
+                                      log=lambda m: logging.warning(f"[LIVE:{name}] {m}")).start()
+            logging.info(f"[LIVE:{name}] Publishing to {where} (segments removed here once sent)")
         except Exception as e:
-            # Without the uploader, segments would pile up on this server and never reach
-            # S3: refuse to start instead.
-            logging.error(f"[LIVE:{name}] S3 uploader could not start: {e}")
+            # Without the publisher, segments would pile up on this server and never reach
+            # the destination: refuse to start instead.
+            logging.error(f"[LIVE:{name}] Output publisher could not start: {e}")
             shutil.rmtree(tmp_dir, ignore_errors=True)
-            return {"success": False, "error": f"S3 upload could not start: {e}"}
+            return {"success": False, "error": f"The output could not be set up: {e}"}
 
     # For fMP4/AV1 output we use bare filenames, so run ffmpeg with cwd=output
     # dir (see build_live_hls_command) — this keeps the init segment and media
     # segments together regardless of OS path separators.
-    ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants) or dest == "MEDIAPACKAGE")) else None
+    ff_cwd = output_dir if (output_type == "HLS" and variants_use_av1(variants)) else None
     from logging_setup import rotate_channel_log
     try:
         os.makedirs(_LOGS_DIR, exist_ok=True)
@@ -625,7 +615,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
     except Exception as e:
         logging.error(f"[LIVE:{name}] FFmpeg could not start: {e}")
-        _stop_watchers({"observer": observer, "handler": handler, "periodic": periodic})
+        _stop_watchers({"publisher": publisher})
         shutil.rmtree(tmp_dir, ignore_errors=True)
         _channel_log_paths.pop(channel_id, None)
         return {"success": False, "error": f"FFmpeg could not start: {e}"}
@@ -638,9 +628,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "output_dir": output_dir,
         "log_path": log_path,
         "channel_config": channel_config,
-        "observer": observer,
-        "handler": handler,
-        "periodic": periodic,
+        "publisher": publisher,
         "s3_client": s3_client,
         "started_at": datetime.utcnow().isoformat(),
         "status": "RUNNING",
@@ -674,6 +662,25 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     }
 
 
+def _build_sink(cfg: dict, dest: str, name: str):
+    """(sink, description) for a channel's HLS destination."""
+    if dest == "S3":
+        bucket, prefix = effective_s3_location(cfg, name)
+        if not bucket:
+            raise ValueError("no S3 bucket (job s3_bucket or S3_BUCKET)")
+        return S3Sink(build_s3_client(), bucket, prefix), f"s3://{bucket}/{prefix}"
+    if dest == "MEDIAPACKAGE":
+        target = mediapackage_target(cfg.get("mediapackage_url", ""))
+        return (MediaPackageSink(target["base"], cfg.get("mediapackage_user", ""),
+                                 cfg.get("mediapackage_password", "")),
+                f"MediaPackage {target['base']}/{target['stem']}.m3u8")
+    local = (cfg.get("local_path") or "").strip()
+    if not local:
+        raise ValueError("no output folder")
+    keep_window = "delete_segments" in (cfg.get("hls_flags") or "delete_segments")
+    return LocalSink(local, keep_window=keep_window), local
+
+
 def _build_live_playback_url(config: dict) -> str:
     dest = config.get("output_destination", "LOCAL").upper()
     master = config.get("master_filename", "live")
@@ -687,8 +694,14 @@ def _build_live_playback_url(config: dict) -> str:
 
 
 def _stop_watchers(pinfo: dict):
-    """Stop the S3 uploader after one last sweep, so the final segment and the final
-    playlist reach S3 before the staging directory is deleted."""
+    """Stop the publisher after one last pass, so the final segment and the final playlist
+    reach the destination before the staging directory is deleted."""
+    pub = pinfo.get("publisher")
+    if pub is not None:
+        try:
+            pub.stop(final_scan=True)
+        except Exception as e:
+            logging.warning(f"Publisher stop error: {e}")
     try:
         if pinfo.get("periodic"):
             pinfo["periodic"].stop()
