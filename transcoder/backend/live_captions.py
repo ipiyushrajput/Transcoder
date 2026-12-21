@@ -51,11 +51,24 @@ def plan(cfg, detected) -> dict:
     if c["mode"] == "off":
         return dict(c, keep=False, signal=False)
     signal = c["mode"] == "passthrough" or bool(detected)
-    return dict(c, keep=True, signal=signal)
+    # Re-timing only matters when there are captions (or we could not look).
+    return dict(c, keep=True, signal=signal, repack=signal or detected is None)
 
 
 def cc_stream_map(p: dict) -> str:
-    parts = ["ccgroup:cc", f"instreamid:{p['channel']}", f"language:{p['language']}"]
-    if p.get("name"):
-        parts.append(f"name:{p['name'].replace(' ', '_')}")
-    return ",".join(parts)
+    """FFmpeg's -cc_stream_map (it takes no name: the publisher writes NAME, see below)."""
+    return ",".join(["ccgroup:cc", f"instreamid:{p['channel']}", f"language:{p['language']}"])
+
+
+def name_in_master(text: str, name: str) -> str:
+    """Set NAME on the CLOSED-CAPTIONS rendition of a master playlist (FFmpeg writes the
+    channel, e.g. NAME="CC1")."""
+    if not name:
+        return text
+    safe = name.replace('"', "'")
+    out = []
+    for line in text.splitlines():
+        if line.startswith("#EXT-X-MEDIA:") and "TYPE=CLOSED-CAPTIONS" in line:
+            line = re.sub(r'NAME="[^"]*"', f'NAME="{safe}"', line)
+        out.append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")

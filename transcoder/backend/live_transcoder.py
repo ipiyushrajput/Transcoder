@@ -171,7 +171,7 @@ def build_live_hls_command(
                             + "".join(f"[v{i}]" for i in range(num))]
         else:
             filter_parts = [f"[0:v]{deint}split={num}{split_labels}"]
-        repack = ",ccrepack" if (captions or {}).get("keep") else ""
+        repack = ",ccrepack" if (captions or {}).get("keep") and (captions or {}).get("repack", True) else ""
         for i, v in enumerate(variants):
             filter_parts.append(
                 f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}{repack}[v{i}out]")
@@ -702,8 +702,13 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             hook = None
             if dest == "MEDIAPACKAGE" or live_cues.is_active(channel_config.get("ad_markers")):
                 hook = scte35.InbandWriter()
+            cc_plan = (resolved or {}).get("captions") if output_type == "HLS" else None
+            master_filter = None
+            if cc_plan and cc_plan.get("signal") and cc_plan.get("name"):
+                import live_captions
+                master_filter = lambda t, n=cc_plan["name"]: live_captions.name_in_master(t, n)  # noqa: E731
             publisher = LivePublisher(output_dir, sink, master_name=f"{master_filename}.m3u8", tagger=cues,
-                                      segment_hook=hook,
+                                      segment_hook=hook, master_filter=master_filter,
                                       log=lambda m: logging.warning(f"[LIVE:{name}] {m}")).start()
             logging.info(f"[LIVE:{name}] Publishing to {where} (segments removed here once sent)")
         except Exception as e:

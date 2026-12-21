@@ -2,6 +2,9 @@
 
 Date: 2026-12-10 · Branch: `claude/transcoder-vod-live-platform-Osi7h`
 
+> Live features added in December 2026 (preview, ABR audio, ad markers, MediaPackage SCTE-35, captions,
+> advanced configuration) and their QA results: see [LIVE_FEATURES.md](LIVE_FEATURES.md).
+
 ## Summary
 
 | | Result |

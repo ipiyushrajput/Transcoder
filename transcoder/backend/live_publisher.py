@@ -218,7 +218,7 @@ class LivePublisher:
                  segment_hook: Optional[Callable[[dict], None]] = None,
                  poll: float = 0.5, retries: int = 3, log: Callable[[str], None] = logging.info,
                  window_grace: int = 2, master_name: Optional[str] = None,
-                 orphan_age: float = 60.0):
+                 orphan_age: float = 60.0, master_filter: Optional[Callable[[str], str]] = None):
         self.dir = staging_dir
         self.sink = sink
         self.tagger = tagger
@@ -228,6 +228,7 @@ class LivePublisher:
         self.log = log
         self.window_grace = window_grace
         self.master_name = master_name
+        self.master_filter = master_filter
         self.orphan_age = orphan_age
         self.dropped = 0
         self._last_sweep = 0.0
@@ -290,6 +291,8 @@ class LivePublisher:
             if self._variants_out:
                 for name, path, text in masters:
                     if self._changed(path):
+                        if self.master_filter is not None:
+                            text = self.master_filter(text)
                         self._send_bytes(name, text.encode("utf-8"))
             if time.monotonic() - self._last_sweep > 10:
                 self._last_sweep = time.monotonic()

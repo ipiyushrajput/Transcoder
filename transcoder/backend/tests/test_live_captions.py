@@ -33,7 +33,11 @@ def test_settings():
     off = live_captions.plan({"mode": "off"}, True)
     assert off["keep"] is False and off["signal"] is False
     assert live_captions.cc_stream_map(live_captions.plan({"mode": "passthrough", "name": "English CC"}, None)) == \
-        "ccgroup:cc,instreamid:CC1,language:en,name:English_CC"
+        "ccgroup:cc,instreamid:CC1,language:en"
+    master = '#EXTM3U\n#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID="cc",NAME="CC1",LANGUAGE="en",INSTREAM-ID="CC1"\nv.m3u8\n'
+    assert 'NAME="English CC"' in live_captions.name_in_master(master, "English CC")
+    assert live_captions.name_in_master(master, "") == master
+    assert live_captions.plan({"mode": "auto"}, False)["repack"] is False
 
 
 def test_command_for_passthrough_and_off():
@@ -94,7 +98,7 @@ def test_real_run_keeps_or_drops_captions(tmp_path, mode, monkeypatch):
     assert media.detect_closed_captions(str(src)) is True
     out = tmp_path / "out"
     out.mkdir()
-    plan = live_captions.plan({"mode": mode}, True)
+    plan = live_captions.plan({"mode": mode, "name": "English CC"}, True)
     rung = dict(RUNG, width=320, height=180, fps=25, resolution="320x180")      # 29.97 -> 25 fps
     cmd = lt.build_live_hls_command(str(src), str(out), [rung], 2, "live", resolved=_res([rung], plan), captions=plan)
     cmd.remove("-re")
