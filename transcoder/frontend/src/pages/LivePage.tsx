@@ -10,6 +10,8 @@ import type { EncodeOptions, LiveInputForm, LiveOutputForm, SourceInfo, Variant 
 import { EncodingOptions } from '../components/EncodingOptions'
 import { AdMarkersCard } from '../components/AdMarkersCard'
 import { AD_DEFAULTS, adMarkersProblems, type AdMarkers } from '../lib/adMarkers'
+import { AdvancedSettings } from '../components/AdvancedSettings'
+import { advancedFrom, type AdvancedValues } from '../lib/advanced'
 import { CAPTION_CHANNELS, CAPTION_DEFAULTS, CAPTION_MODES, captionsProblem, type CaptionsForm } from '../lib/captions'
 import { CollapsibleCard } from '../components/CollapsibleCard'
 import { InputUrlField } from '../components/InputUrlField'
@@ -44,6 +46,7 @@ export function LivePage() {
   const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
   const [adMarkers, setAdMarkers] = useState<AdMarkers>(AD_DEFAULTS)
   const [captions, setCaptions] = useState<CaptionsForm>(CAPTION_DEFAULTS)
+  const [advanced, setAdvanced] = useState<AdvancedValues>({})
   const [source, setSource] = useState<SourceInfo | null>(null)
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
@@ -54,7 +57,7 @@ export function LivePage() {
   const [loading, setLoading] = useState(false)
   const [saved, setSaved] = useState(false)
 
-  const current = JSON.stringify([input, output, variants, options, adMarkers, captions])
+  const current = JSON.stringify([input, output, variants, options, adMarkers, captions, advanced])
   const baseline = useRef(current)
   const dirty = !saved && current !== baseline.current
   useEffect(() => guardUnsaved(dirty), [dirty])
@@ -75,7 +78,9 @@ export function LivePage() {
         setOptions(p.options)
         setAdMarkers(p.adMarkers)
         setCaptions(p.captions)
-        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers, p.captions])
+        const adv = advancedFrom((job.options as Record<string, unknown> | null)?.advanced)
+        setAdvanced(adv)
+        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers, p.captions, adv])
         if (p.mode === 'edit' && p.jobId) {
           setEdit({ jobId: p.jobId, wasRunning: p.wasRunning, passwordSet: p.passwordSet })
         } else {
@@ -94,12 +99,13 @@ export function LivePage() {
     setOptions(DEFAULT_ENCODE_OPTIONS)
     setAdMarkers(AD_DEFAULTS)
     setCaptions(CAPTION_DEFAULTS)
+    setAdvanced({})
     setSource(null)
     setErrors({})
     setSubmitError('')
     setEdit(null)
     setCloneNote('')
-    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS])
+    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS, {}])
     window.history.replaceState(null, '', window.location.pathname)
   }
 
@@ -130,6 +136,7 @@ export function LivePage() {
       ...output,
       ...options,
       ...(output.output_type === 'HLS' ? { ad_markers: adMarkers, captions } : {}),
+      ...(Object.keys(advanced).length ? { advanced } : {}),
       variants,
     }
     try {
@@ -343,6 +350,8 @@ export function LivePage() {
         </CollapsibleCard>
 
         <AdMarkersCard step={4} value={adMarkers} onChange={setAdMarkers} disabled={!isHls} problems={adProblems} />
+
+        <AdvancedSettings kind="live" step={5} value={advanced} onChange={setAdvanced} />
       </PageBody>
 
     </>

@@ -129,6 +129,16 @@ def _int_arg(name: str, default: int) -> int:
         return default
 
 
+@common_bp.route("/options/advanced", methods=["GET"])
+def advanced_settings():
+    """The advanced settings a VOD job and a live channel accept, with their defaults (the
+    values used when a job does not set them)."""
+    import advanced_options
+    resp = jsonify({"vod": advanced_options.schema("vod"), "live": advanced_options.schema("live")})
+    resp.headers["Cache-Control"] = "max-age=3600"
+    return resp
+
+
 @common_bp.route("/templates", methods=["GET"])
 def get_templates():
     """Serve quick templates. AV1 templates are remapped to an AV1 encoder this

@@ -101,6 +101,8 @@ export const api = {
   health: () => request<HealthResponse>('/health'),
   templates: () => request<Templates>('/templates'),
   av1Encoders: () => request<Av1Info>('/av1-encoders'),
+  advancedOptions: () =>
+    request<{ vod: import('../lib/advanced').AdvancedField[]; live: import('../lib/advanced').AdvancedField[] }>('/options/advanced'),
   listJobs: (query: { page?: number; per_page?: number; type?: string; status?: string }) =>
     request<JobsPage>('/jobs', { query }),
   jobsSummary: () =>

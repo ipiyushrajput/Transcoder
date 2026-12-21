@@ -438,12 +438,17 @@ def _send_failure_webhook(job: VodJob, error: str, stage: Optional[str]) -> None
 # ----------------------------------------------------------------------------
 # The pipeline
 # ----------------------------------------------------------------------------
+def advanced_options_resolve(opts: dict) -> dict:
+    import advanced_options
+    return advanced_options.resolve(opts.get("advanced"), "vod")
+
+
 def _job_options(cfg: dict) -> dict:
     o = dict(cfg.get("options") or {})
     # Top-level keys win (the API accepts both shapes).
     for k in ("deinterlace", "aspect_mode", "output_aspect", "color", "audio_sample_rate",
               "audio_channels", "loudnorm_enabled", "loudnorm_i", "loudnorm_lra", "loudnorm_tp",
-              "thumbnails_enabled", "scte35_pid_in_pmt", "scte35_pid"):
+              "thumbnails_enabled", "scte35_pid_in_pmt", "scte35_pid", "advanced"):
         if k in cfg:
             o[k] = cfg[k]
     return o
@@ -517,7 +522,12 @@ def _pipeline(job: VodJob, ctx: dict):
         raise JobFailed(str(e), "PROBING")
     # Highest resolution first: the top rung is the reference for subtitles and ad markers.
     rungs.sort(key=lambda r: (int(r["height"]), int(r.get("video_bitrate") or 0)), reverse=True)
+    import advanced_options
+    adv = advanced_options.resolve(opts.get("advanced"), "vod")
+    for r in rungs:
+        r["advanced"] = adv
     audio = media.resolve_audio(opts, probe, variants_in)
+    audio["advanced"] = advanced_options_resolve(opts)
     has_audio = bool(probe.get("has_audio"))
     deint = media.should_deinterlace(opts.get("deinterlace", "auto"), probe)
     aspect_mode = opts.get("aspect_mode") or "pad"
@@ -925,10 +935,16 @@ def _video_output_args(r: dict, preset: str, kf_expr: str, frames: Optional[int]
     else:
         rc_args, rc_params = _rate_control_args(r)
         gop = r["gop_frames"]
-        base = [f"rc-lookahead={int(r.get('rc_lookahead') or 32)}",
-                f"bframes={int(r.get('bframes') if r.get('bframes') not in (None, '') else 3)}",
-                f"ref={int(r.get('reference_frames') or 4)}", rc_params,
-                f"keyint={gop}", "min-keyint=1", "scenecut=0", "open-gop=0", "repeat-headers=1"]
+        import advanced_options as ao
+        # Job-level advanced settings, with a rendition's own rc_lookahead / bframes on top.
+        adv = dict(r.get("advanced") or ao.resolve({}, "vod"))
+        if r.get("rc_lookahead") not in (None, ""):
+            adv["rc_lookahead"] = int(r["rc_lookahead"])
+        if r.get("bframes") not in (None, ""):
+            adv["bframes"] = int(r["bframes"])
+        x = ao.x26x_params(adv, codec)
+        base = x[:2] + [f"ref={int(r.get('reference_frames') or 4)}", rc_params] + ao.gop_params(adv, gop) \
+            + ["repeat-headers=1"] + x[2:]
         level = r.get("level")
         if level not in (None, "", "auto"):
             base.append(f"level={level}" if codec == "libx264" else f"level-idc={level}")
@@ -956,6 +972,7 @@ def _video_output_args(r: dict, preset: str, kf_expr: str, frames: Optional[int]
                 if prof not in (None, "", "auto"):
                     args += ["-profile:v", str(prof)]
         args += rc_args + ["-a53cc", "0", "-preset", str(r.get("preset") or preset)]
+        args += ao.tune_args(adv)
     threads = int(r.get("threads") or 0)
     if threads > 0:
         args += ["-threads:v", str(threads)]
@@ -1030,8 +1047,12 @@ def _audio_clip_cmd(input_url: str, idx: int, clip, whole_file: bool, bitrates: 
         out = os.path.join(clip_dir, f"clip_{idx:03d}_audio_{br // 1000}k.mp4")
         paths[br] = out
         cmd += ["-map", "0:a:0", "-vn", "-sn", "-dn"]
-        if loudnorm:
-            cmd += ["-af", loudnorm]
+        import advanced_options as ao
+        af = ao.audio_filters(audio.get("advanced") or {}, loudnorm=bool(loudnorm)) + ([loudnorm] if loudnorm else [])
+        if af:
+            cmd += ["-af", ",".join(af)]
+        if (audio.get("advanced") or {}).get("audio_language"):
+            cmd += ["-metadata:s:a:0", f"language={audio['advanced']['audio_language']}"]
         cmd += ["-c:a", codec or "aac"]
         if audio.get("sample_rate"):
             cmd += ["-ar", str(audio["sample_rate"])]

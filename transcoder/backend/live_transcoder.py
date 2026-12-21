@@ -116,6 +116,7 @@ def build_live_hls_command(
     copy_ts: bool = False,
     scte35_out: Optional[str] = None,
     captions: Optional[dict] = None,
+    advanced: Optional[dict] = None,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
 
@@ -148,7 +149,12 @@ def build_live_hls_command(
 
     `captions` (live_captions.plan): keep or drop embedded 608/708 captions, and list them
     in the master playlist.
+
+    `advanced` (advanced_options.resolve(..., "live")): encoder, audio, packaging and input
+    settings; their defaults give the command this builder always produced.
     """
+    import advanced_options as ao
+    adv = advanced if advanced is not None else ao.resolve({}, "live")
     num = len(variants)
     has_audio = True if resolved is None else bool(resolved.get("has_audio"))
     if audio_url:
@@ -180,8 +186,12 @@ def build_live_hls_command(
     if preview_path:
         filter_parts.append(preview_filter("[vprev]", "[vprevout]", preview_height, preview_interval))
     if has_audio:
+        afilters = ao.audio_filters(adv, loudnorm=bool(adv.get("live_loudnorm")))
+        if adv.get("live_loudnorm"):
+            afilters.append(f"loudnorm=I={float(adv.get('live_loudnorm_i') or -23):g}:LRA=7:TP=-2")
+        achain = ",".join(afilters + [f"asplit={num}"])
         filter_parts.append(
-            f"[{audio_in}]asplit={num}{''.join(f'[a{i}out]' for i in range(num))}"
+            f"[{audio_in}]{achain}{''.join(f'[a{i}out]' for i in range(num))}"
         )
     filter_complex = "; ".join(filter_parts)
 
@@ -194,7 +204,9 @@ def build_live_hls_command(
     # CPU allows, so a 3s clip can emit hours of "live" segments in seconds
     # (and looping makes it unbounded). Live transports pace themselves, but
     # -re is harmless there and keeps one consistent path.
-    cmd.extend(["-re"])
+    if adv.get("realtime_read", True):
+        cmd.extend(["-re"])
+    cmd.extend(_input_options(adv, input_url, input_type))
 
     # For RTMP/SRT, avoid reconnect issues
     if input_type == "SRT":
@@ -210,7 +222,9 @@ def build_live_hls_command(
 
     cmd.extend(["-i", input_url])
     if audio_url:
-        cmd.extend(["-re"])
+        if adv.get("realtime_read", True):
+            cmd.extend(["-re"])
+        cmd.extend(_input_options(adv, audio_url, "HLS"))
         if loop_input:
             cmd.extend(["-stream_loop", "-1"])
         cmd.extend(["-i", audio_url])
@@ -249,10 +263,11 @@ def build_live_hls_command(
                   f"nal-hrd=cbr:bitrate={bitrate // 1000}:vbv-maxrate={maxrate // 1000}:"
                   f"vbv-bufsize={bufsize // 1000}")
             if codec == "libx264":
-                x264_params = f"rc-lookahead=16:bframes=2:ref={ref}:{rc}"
+                parts = ao.x26x_params(adv, codec) + [f"ref={ref}", rc]
                 if resolved is not None:
-                    x264_params += f":keyint={gop}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
-                cmd.extend([f"-x264-params:v:{i}", x264_params])
+                    parts += ao.gop_params(adv, gop) + ["repeat-headers=1"]
+                cmd.extend([f"-x264-params:v:{i}", ":".join(parts)])
+                cmd.extend(ao.tune_args(adv, i))
                 if str(profile or "auto").lower() != "auto":
                     prof = profile
                     if resolved is not None and "10" in v.get("pix_fmt", "") and \
@@ -263,10 +278,11 @@ def build_live_hls_command(
                     cmd.extend([f"-level:v:{i}", str(level)])
             elif codec == "libx265":
                 rc265 = rc.replace("nal-hrd=cbr:", "").replace(f"bitrate={bitrate // 1000}:", "")
-                x265_params = f"rc-lookahead=16:bframes=2:ref={ref}:{rc265}"
+                parts = ao.x26x_params(adv, codec) + [f"ref={ref}", rc265]
                 if resolved is not None:
-                    x265_params += f":keyint={gop}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
-                cmd.extend([f"-x265-params:v:{i}", x265_params, f"-tag:v:{i}", "hvc1"])
+                    parts += ao.gop_params(adv, gop) + ["repeat-headers=1"]
+                cmd.extend([f"-x265-params:v:{i}", ":".join(parts), f"-tag:v:{i}", "hvc1"])
+                cmd.extend(ao.tune_args(adv, i))
             if crf_mode:
                 cmd.extend([f"-crf:v:{i}", str(v.get("crf"))])
             else:
@@ -295,6 +311,8 @@ def build_live_hls_command(
                 cmd.extend([f"-ar:a:{i}", str(sr)])
             if audio_opts.get("channels"):
                 cmd.extend([f"-ac:a:{i}", str(audio_opts["channels"])])
+            if adv.get("audio_language"):
+                cmd.extend([f"-metadata:s:a:{i}", f"language={adv['audio_language']}"])
 
     signal_cc = bool((captions or {}).get("signal"))
     stream_map = " ".join(
@@ -350,35 +368,49 @@ def build_live_hls_command(
     # existing absolute paths (no init segment, so it is unaffected).
     if copy_ts:
         cmd.extend(["-muxdelay", "0", "-muxpreload", "0"])
-    if use_av1:
-        seg_ext = _av1_segment_ext(variants)
+    # AV1 needs fMP4; other ladders use the container chosen in Advanced (MPEG-TS by default).
+    fmp4 = use_av1 or adv.get("hls_segment_type") == "fmp4"
+    flags = hls_flags
+    for flag, on in (("program_date_time", adv.get("program_date_time")),
+                     ("independent_segments", adv.get("independent_segments"))):
+        if on and flag not in flags.split("+"):
+            flags = f"{flags}+{flag}" if flags else flag
+    common = ["-f", "hls", "-start_number", str(int(adv.get("start_number") or 1)),
+              "-hls_time", str(segment_size), "-hls_list_size", str(hls_list_size),
+              "-master_pl_name", f"{master_filename}.m3u8", "-hls_flags", flags]
+    if fmp4:
+        seg_ext = _av1_segment_ext(variants) if use_av1 else "m4s"
         variant_playlist = "live_%v.m3u8"
-        cmd.extend([
-            "-f", "hls",
-            "-start_number", "1",
-            "-hls_time", str(segment_size),
-            "-hls_list_size", str(hls_list_size),
-            "-master_pl_name", f"{master_filename}.m3u8",
-            "-hls_flags", hls_flags,
+        cmd.extend(common + [
             "-hls_segment_type", "fmp4",
             "-hls_fmp4_init_filename", "init_%v.mp4",
             "-hls_segment_filename", f"seg_%v_%05d.{seg_ext}",
         ])
     else:
         variant_playlist = os.path.join(output_dir, "live_%v.m3u8")
-        cmd.extend([
-            "-f", "hls",
-            "-start_number", "1",
-            "-hls_time", str(segment_size),
-            "-hls_list_size", str(hls_list_size),
-            "-master_pl_name", f"{master_filename}.m3u8",
-            "-hls_flags", hls_flags,
+        cmd.extend(common + [
             "-hls_segment_type", "mpegts",
             "-hls_segment_filename", os.path.join(output_dir, "seg_%v_%05d.ts"),
         ])
 
     cmd.append(variant_playlist)
     return cmd + preview_output_args("[vprevout]", preview_path) + scte35_output_args(scte35_out)
+
+
+def _input_options(adv: dict, url: str, input_type: str) -> List[str]:
+    """Per-input options from the advanced settings (placed before that input's -i)."""
+    out: List[str] = []
+    u = (url or "").lower()
+    if u.startswith(("http://", "https://")):
+        if (input_type or "").upper() == "HLS" or u.split("?", 1)[0].endswith(".m3u8"):
+            if int(adv.get("live_start_index", -3)) != -3:
+                out += ["-live_start_index", str(int(adv["live_start_index"]))]
+        if adv.get("reconnect"):
+            out += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+                    "-reconnect_delay_max", str(int(adv.get("reconnect_delay_max") or 10))]
+    if int(adv.get("rw_timeout") or 0) > 0 and not u.startswith(("udp://", "rtp://")):
+        out += ["-rw_timeout", str(int(adv["rw_timeout"]) * 1_000_000)]
+    return out
 
 
 def scte35_output_args(path: Optional[str]) -> List[str]:
@@ -405,7 +437,7 @@ def preview_output_args(label: str, preview_path: Optional[str]) -> List[str]:
 
 
 LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
-                    "audio_sample_rate", "audio_channels", "ad_markers", "captions")
+                    "audio_sample_rate", "audio_channels", "ad_markers", "captions", "advanced")
 
 
 def _needs_probe(cfg: dict) -> bool:
@@ -572,6 +604,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     source_url = resolution.get("url") or input_url
     audio_url = resolution.get("audio_url")
     preview_path = os.path.join(tmp_dir, PREVIEW_FILE)
+    import advanced_options
+    adv_live = advanced_options.resolve(channel_config.get("advanced"), "live")
     ad_cfg = live_cues.normalize(channel_config.get("ad_markers"))
     passthrough = output_type == "HLS" and ad_cfg["input"] == "passthrough"
     scte35_fifo = None
@@ -626,6 +660,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             copy_ts=passthrough,
             scte35_out=scte35_fifo,
             captions=resolved.get("captions"),
+            advanced=adv_live,
+            preview_height=int(adv_live.get("preview_height") or 270),
             input_url=source_url,
             output_dir=output_dir,
             variants=resolved["rungs"],
@@ -694,7 +730,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     # For fMP4/AV1 output we use bare filenames, so run ffmpeg with cwd=output
     # dir (see build_live_hls_command) — this keeps the init segment and media
     # segments together regardless of OS path separators.
-    ff_cwd = output_dir if (output_type == "HLS" and variants_use_av1(variants)) else None
+    ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants)
+                                                      or adv_live.get("hls_segment_type") == "fmp4")) else None
     from logging_setup import rotate_channel_log
     try:
         os.makedirs(_LOGS_DIR, exist_ok=True)

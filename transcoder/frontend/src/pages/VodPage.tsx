@@ -5,6 +5,8 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AdvancedSettings } from '../components/AdvancedSettings'
+import { advancedFrom, type AdvancedValues } from '../lib/advanced'
 import { api } from '../api/client'
 import type { EncodeOptions, EsamForm, SourceInfo, Variant, VodExtras, VodInputForm, VodOutputForm } from '../api/types'
 import { EncodingOptions } from '../components/EncodingOptions'
@@ -43,6 +45,7 @@ export function VodPage() {
   const [esam, setEsam] = useState<EsamForm>(DEFAULT_ESAM)
   const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
   const [extras, setExtras] = useState<VodExtras>(DEFAULT_VOD_EXTRAS)
+  const [advanced, setAdvanced] = useState<AdvancedValues>({})
   const [source, setSource] = useState<SourceInfo | null>(null)
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
@@ -66,14 +69,17 @@ export function VodPage() {
         setOptions(p.options)
         setExtras(p.extras)
         setCloneNote(`Copy of ${p.input.channel_name}`)
-        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.esam, p.options, p.extras])
+        const stored = { ...(job.options ?? {}), ...(job.config ?? {}) } as Record<string, unknown>
+        const adv = advancedFrom(stored.advanced)
+        setAdvanced(adv)
+        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.esam, p.options, p.extras, adv])
       })
       .catch((e) => setSubmitError((e as Error).message))
       .finally(() => setLoadingClone(false))
   }, [])
 
   // Unsaved input asks before the page is left.
-  const current = JSON.stringify([input, output, variants, esam, options, extras])
+  const current = JSON.stringify([input, output, variants, esam, options, extras, advanced])
   const baseline = useRef(current)
   const dirty = !saved && current !== baseline.current
   useEffect(() => guardUnsaved(dirty), [dirty])
@@ -85,12 +91,13 @@ export function VodPage() {
     setEsam(DEFAULT_ESAM)
     setOptions(DEFAULT_ENCODE_OPTIONS)
     setExtras(DEFAULT_VOD_EXTRAS)
+    setAdvanced({})
     setSource(null)
     setErrors({})
     setSubmitError('')
     setCloneNote('')
     baseline.current = JSON.stringify([VOD_DEFAULT_INPUT, VOD_DEFAULT_OUTPUT, [], DEFAULT_ESAM,
-      DEFAULT_ENCODE_OPTIONS, DEFAULT_VOD_EXTRAS])
+      DEFAULT_ENCODE_OPTIONS, DEFAULT_VOD_EXTRAS, {}])
     window.history.replaceState(null, '', window.location.pathname)
   }
 
@@ -117,6 +124,7 @@ export function VodPage() {
         ...esam,
         ...options,
         ...extras,
+        ...(Object.keys(advanced).length ? { advanced } : {}),
         variants,
       })
       setSaved(true)
@@ -333,6 +341,8 @@ export function VodPage() {
             </div>
           ) : null}
         </CollapsibleCard>
+
+        <AdvancedSettings kind="vod" step={5} value={advanced} onChange={setAdvanced} />
       </PageBody>
 
     </>
