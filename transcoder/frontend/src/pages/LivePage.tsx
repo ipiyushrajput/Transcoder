@@ -10,6 +10,7 @@ import type { EncodeOptions, LiveInputForm, LiveOutputForm, SourceInfo, Variant 
 import { EncodingOptions } from '../components/EncodingOptions'
 import { AdMarkersCard } from '../components/AdMarkersCard'
 import { AD_DEFAULTS, adMarkersProblems, type AdMarkers } from '../lib/adMarkers'
+import { CAPTION_CHANNELS, CAPTION_DEFAULTS, CAPTION_MODES, captionsProblem, type CaptionsForm } from '../lib/captions'
 import { CollapsibleCard } from '../components/CollapsibleCard'
 import { InputUrlField } from '../components/InputUrlField'
 import { PageBody, PageHeader } from '../components/layout/PageHeader'
@@ -34,7 +35,7 @@ import {
 
 const DEST_LABEL: Record<string, string> = { LOCAL: 'Server directory', S3: 'Amazon S3', MEDIAPACKAGE: 'MediaPackage' }
 
-type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers', string>>
+type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers' | 'captions', string>>
 
 export function LivePage() {
   const [input, setInput] = useState<LiveInputForm>(LIVE_DEFAULT_INPUT)
@@ -42,6 +43,7 @@ export function LivePage() {
   const [variants, setVariants] = useState<Variant[]>([])
   const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
   const [adMarkers, setAdMarkers] = useState<AdMarkers>(AD_DEFAULTS)
+  const [captions, setCaptions] = useState<CaptionsForm>(CAPTION_DEFAULTS)
   const [source, setSource] = useState<SourceInfo | null>(null)
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
@@ -52,7 +54,7 @@ export function LivePage() {
   const [loading, setLoading] = useState(false)
   const [saved, setSaved] = useState(false)
 
-  const current = JSON.stringify([input, output, variants, options, adMarkers])
+  const current = JSON.stringify([input, output, variants, options, adMarkers, captions])
   const baseline = useRef(current)
   const dirty = !saved && current !== baseline.current
   useEffect(() => guardUnsaved(dirty), [dirty])
@@ -72,7 +74,8 @@ export function LivePage() {
         setVariants(p.variants)
         setOptions(p.options)
         setAdMarkers(p.adMarkers)
-        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers])
+        setCaptions(p.captions)
+        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers, p.captions])
         if (p.mode === 'edit' && p.jobId) {
           setEdit({ jobId: p.jobId, wasRunning: p.wasRunning, passwordSet: p.passwordSet })
         } else {
@@ -90,12 +93,13 @@ export function LivePage() {
     setVariants([])
     setOptions(DEFAULT_ENCODE_OPTIONS)
     setAdMarkers(AD_DEFAULTS)
+    setCaptions(CAPTION_DEFAULTS)
     setSource(null)
     setErrors({})
     setSubmitError('')
     setEdit(null)
     setCloneNote('')
-    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS])
+    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS])
     window.history.replaceState(null, '', window.location.pathname)
   }
 
@@ -110,6 +114,8 @@ export function LivePage() {
       e.mediapackage_url = 'MediaPackage ingest URL is required'
     if (!(output.segment_length >= 1)) e.segment_length = 'At least 1 second'
     if (output.output_type === 'HLS' && adProblems.length) e.ad_markers = adProblems[0]
+    const cc = captionsProblem(captions)
+    if (cc) e.captions = cc
     setErrors(e)
     return Object.keys(e).length === 0
   }
@@ -123,7 +129,7 @@ export function LivePage() {
       ...input,
       ...output,
       ...options,
-      ...(output.output_type === 'HLS' ? { ad_markers: adMarkers } : {}),
+      ...(output.output_type === 'HLS' ? { ad_markers: adMarkers, captions } : {}),
       variants,
     }
     try {
@@ -316,6 +322,24 @@ export function LivePage() {
           <VariantLadder mode="live" value={variants} onChange={setVariants} error={errors.variants}
             source={source} segmentLength={output.segment_length} />
           <EncodingOptions value={options} onChange={setOptions} source={source} />
+          {isHls && (
+            <SubSection title="Captions (CEA-608/708 in the video)">
+              <FieldGrid cols={4}>
+                <SelectInput label="Embedded captions" value={captions.mode} options={CAPTION_MODES}
+                  onChange={(v) => setCaptions({ ...captions, mode: v as CaptionsForm['mode'] })} />
+                {captions.mode !== 'off' && (
+                  <>
+                    <SelectInput label="Channel" value={captions.channel} options={CAPTION_CHANNELS}
+                      onChange={(v) => setCaptions({ ...captions, channel: v })} />
+                    <TextInput label="Language" mono value={captions.language} error={errors.captions}
+                      onChange={(v) => setCaptions({ ...captions, language: v.trim() })} />
+                    <TextInput label="Name in players" value={captions.name} placeholder="e.g. English CC"
+                      onChange={(v) => setCaptions({ ...captions, name: v })} />
+                  </>
+                )}
+              </FieldGrid>
+            </SubSection>
+          )}
         </CollapsibleCard>
 
         <AdMarkersCard step={4} value={adMarkers} onChange={setAdMarkers} disabled={!isHls} problems={adProblems} />

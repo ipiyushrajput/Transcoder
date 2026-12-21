@@ -251,7 +251,8 @@ export interface LiveOutputForm {
 
 export type VodFormPayload = { name: string; variants: Variant[] } & VodInputForm & VodOutputForm &
   EsamForm & EncodeOptions & VodExtras
-export type LiveFormPayload = { name: string; variants: Variant[]; ad_markers?: import('../lib/adMarkers').AdMarkers } &
+export type LiveFormPayload = { name: string; variants: Variant[]; ad_markers?: import('../lib/adMarkers').AdMarkers;
+  captions?: import('../lib/captions').CaptionsForm } &
   LiveInputForm & LiveOutputForm & EncodeOptions
 
 export interface VodPrefill {
@@ -274,6 +275,7 @@ export interface LivePrefill {
   variants: Variant[]
   options: EncodeOptions
   adMarkers: import('../lib/adMarkers').AdMarkers
+  captions: import('../lib/captions').CaptionsForm
 }
 
 /** What Validate found in the input, for "Follow source (…)" hints in the form. */

@@ -115,6 +115,7 @@ def build_live_hls_command(
     preview_interval: float = 2.0,
     copy_ts: bool = False,
     scte35_out: Optional[str] = None,
+    captions: Optional[dict] = None,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
 
@@ -144,6 +145,9 @@ def build_live_hls_command(
     markers read from the input land on the output segment with the same PTS.
     `scte35_out` writes the input's SCTE-35 data stream, raw, to that path (a FIFO read by
     live_input_cues.InbandCueReader).
+
+    `captions` (live_captions.plan): keep or drop embedded 608/708 captions, and list them
+    in the master playlist.
     """
     num = len(variants)
     has_audio = True if resolved is None else bool(resolved.get("has_audio"))
@@ -161,9 +165,10 @@ def build_live_hls_command(
                             + "".join(f"[v{i}]" for i in range(num))]
         else:
             filter_parts = [f"[0:v]{deint}split={num}{split_labels}"]
+        repack = ",ccrepack" if (captions or {}).get("keep") else ""
         for i, v in enumerate(variants):
             filter_parts.append(
-                f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}[v{i}out]")
+                f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}{repack}[v{i}out]")
     else:
         filter_parts = [f"[0:v]split={outs}{split_labels}"]
         for i, v in enumerate(variants):
@@ -270,6 +275,8 @@ def build_live_hls_command(
                 f"-g:v:{i}", str(gop),
                 f"-preset:v:{i}", str(v.get("preset") or preset),
             ])
+            if captions is not None and codec in ("libx264", "libx265"):
+                cmd.extend([f"-a53cc:v:{i}", "1" if captions.get("keep") else "0"])
 
         if resolved is not None:
             # Frame rate comes from the fps filter in the graph.
@@ -289,12 +296,17 @@ def build_live_hls_command(
             if audio_opts.get("channels"):
                 cmd.extend([f"-ac:a:{i}", str(audio_opts["channels"])])
 
+    signal_cc = bool((captions or {}).get("signal"))
     stream_map = " ".join(
         (f"v:{i},a:{i}" if has_audio else f"v:{i}")
+        + (",ccgroup:cc" if signal_cc else "")
         + f",name:{v.get('name') or str(v.get('height', i)) + 'p'}"
         for i, v in enumerate(variants)
     )
     cmd.extend(["-var_stream_map", stream_map])
+    if signal_cc:
+        import live_captions
+        cmd.extend(["-cc_stream_map", live_captions.cc_stream_map(captions)])
 
     use_av1 = variants_use_av1(variants)
 
@@ -393,7 +405,7 @@ def preview_output_args(label: str, preview_path: Optional[str]) -> List[str]:
 
 
 LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
-                    "audio_sample_rate", "audio_channels", "ad_markers")
+                    "audio_sample_rate", "audio_channels", "ad_markers", "captions")
 
 
 def _needs_probe(cfg: dict) -> bool:
@@ -455,7 +467,16 @@ def resolve_live_params(cfg: dict, source_url: str, log=logging.info,
             log(f"Audio rendition probe failed ({e}); using the fixed audio values.")
     variants = [dict(v) for v in cfg.get("variants") or []]
     rungs = media.resolve_variants(variants, opts, probe, seg)
-    return {"rungs": rungs, "audio": media.resolve_audio(opts, probe, variants),
+    import live_captions
+    cc_cfg = live_captions.normalize(cfg.get("captions"))
+    detected = None
+    if cc_cfg["mode"] == "auto" and not push_input and probe.get("has_video", True) and "codec" in probe:
+        detected = media.detect_closed_captions(source_url)
+        log("Embedded captions: " + ("found" if detected else "none found" if detected is False else "not checked"))
+    captions = live_captions.plan(cc_cfg, detected)
+    if captions["keep"] and any(is_av1(r.get("video_codec", "")) for r in rungs):
+        log("AV1 renditions cannot carry embedded captions; they are dropped on those renditions.")
+    return {"rungs": rungs, "captions": captions, "audio": media.resolve_audio(opts, probe, variants),
             "deinterlace": media.should_deinterlace(opts.get("deinterlace", "auto"), probe),
             "aspect_mode": opts.get("aspect_mode") or "pad",
             "has_audio": bool(probe.get("has_audio", True)), "probe": probe}
@@ -604,6 +625,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         ffmpeg_cmd = build_live_hls_command(
             copy_ts=passthrough,
             scte35_out=scte35_fifo,
+            captions=resolved.get("captions"),
             input_url=source_url,
             output_dir=output_dir,
             variants=resolved["rungs"],

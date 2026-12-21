@@ -178,6 +178,10 @@ def _validate_channel_request(data: dict):
     ad_error = live_cues.problem(data.get("ad_markers"))
     if ad_error:
         return ad_error, 400
+    import live_captions
+    cc_error = live_captions.problem(data.get("captions"))
+    if cc_error:
+        return cc_error, 400
     url_error = check_job_urls(data)
     if url_error:
         return url_error, 400

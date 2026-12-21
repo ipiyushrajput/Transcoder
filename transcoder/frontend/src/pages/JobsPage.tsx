@@ -477,6 +477,12 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           {job.type === 'LIVE' && (job.options as Record<string, unknown>).ad_markers != null && (
             <Row label="Ad markers" value={describeAdMarkers((job.options as Record<string, unknown>).ad_markers)} />
           )}
+          {job.type === 'LIVE' && (job.options as Record<string, unknown>).captions != null && (
+            <Row label="Captions" value={(() => {
+              const c = (job.options as Record<string, { mode?: string; channel?: string; language?: string }>).captions
+              return c.mode === 'off' ? 'Removed' : `${c.mode === 'passthrough' ? 'Pass through' : 'Auto'} · ${c.channel ?? 'CC1'} · ${c.language ?? 'en'}`
+            })()} />
+          )}
           {job.type === 'VOD' && (
             <>
               <Row label="Loudness" value={job.options.loudnorm_enabled

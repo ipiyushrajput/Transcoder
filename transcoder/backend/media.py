@@ -170,6 +170,28 @@ def _first_frame_interlaced(url: str) -> Optional[bool]:
         return None
 
 
+def detect_closed_captions(url: str, frames: int = 60) -> Optional[bool]:
+    """Whether the first video frames carry A/53 (CEA-608/708) caption data. ffprobe's own
+    closed_captions stream flag is not reliable for this, so the frames' side data is read.
+    None when the input could not be read."""
+    s = get_settings()
+    cmd = [s.ffprobe_path, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+#{int(frames)}",
+           "-show_entries", "frame=side_data_list:side_data=side_data_type", "-of", "json", url]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=s.ffprobe_timeout_seconds)
+        data = json.loads(r.stdout or "{}")
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+        return None
+    # With a side_data section filter, ffprobe lists packets and frames together.
+    found = data.get("frames")
+    if found is None and "packets_and_frames" in data:
+        found = [x for x in data["packets_and_frames"] if x.get("type") == "frame"]
+    if found is None:
+        return None
+    return any("Closed Captions" in str(sd.get("side_data_type", ""))
+               for f in found for sd in (f.get("side_data_list") or []))
+
+
 def probe_media(url: str, detect_interlace: bool = True) -> Dict[str, Any]:
     """One ffprobe of the input. Raises ResolveError when it cannot be read at all."""
     s = get_settings()
