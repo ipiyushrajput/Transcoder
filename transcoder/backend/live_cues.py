@@ -263,13 +263,19 @@ class CueEngine:
     def add_input_cue(self, kind: str, pts: int, duration: Optional[float] = None,
                       event_id: Optional[int] = None, scte_b64: Optional[str] = None,
                       source_styles: Optional[List[str]] = None, cue_out_format: Optional[str] = None,
-                      cont_duration: Optional[float] = None) -> Optional[Break]:
+                      cont_duration: Optional[float] = None, asset: Optional[dict] = None) -> Optional[Break]:
         """A cue read from the input. 'out' opens a break (unless one with the same event id is
         already known), 'in' ends the open input break at `pts`."""
         if self.cfg["input"] != "passthrough":
             return None
-        raw = scte35.to_bytes(scte_b64) if scte_b64 else None
-        keep_source = self.cfg["output_style"] == "source" and source_styles
+        try:
+            raw = scte35.to_bytes(scte_b64) if scte_b64 else None
+        except Exception:
+            raw = None
+        # "Same as the input": the input's own SCTE-35 message, and its tag family when it
+        # came from a manifest (in-band messages have none: the selected styles are used).
+        keep_source = self.cfg["output_style"] == "source"
+        source_styles = [x for x in (source_styles or []) if x in tags_mod.STYLES] or None
         with self._lock:
             if kind == "out":
                 for b in self.breaks:
@@ -280,7 +286,8 @@ class CueEngine:
                                        event_id=event_id, scte_out=raw if keep_source else None,
                                        cont_duration=cont_duration,
                                        styles=source_styles if keep_source else None,
-                                       cue_out_format=cue_out_format if keep_source else None)
+                                       cue_out_format=cue_out_format if keep_source else None,
+                                       asset=asset if keep_source and asset else None)
             for b in reversed(self.breaks):
                 if b.source == "input" and b.in_pts is None and pts_diff(pts, b.out_pts) >= 0:
                     b.in_pts = pts & PTS_MASK

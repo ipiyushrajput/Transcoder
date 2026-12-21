@@ -194,7 +194,8 @@ def probe_media(url: str, detect_interlace: bool = True) -> Dict[str, Any]:
         raise ResolveError("ffprobe found no audio or video stream in the input"
                            + (f": {err[0]}" if err else ""))
 
-    info: Dict[str, Any] = {"has_video": v is not None, "has_audio": a is not None}
+    info: Dict[str, Any] = {"has_video": v is not None, "has_audio": a is not None,
+                            "has_scte35": any(x.get("codec_name") == "scte_35" for x in streams)}
     try:
         info["duration"] = float(fmt.get("duration") or (v or {}).get("duration") or 0.0)
     except (TypeError, ValueError):

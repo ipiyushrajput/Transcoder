@@ -15,7 +15,8 @@ from live_publisher import LivePublisher, S3Sink, MediaPackageSink, LocalSink
 import live_cues
 from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
-from hls_input import resolve_live_input, should_loop
+from hls_input import resolve_live_input, should_loop, looks_like_hls
+from live_input_cues import ManifestCueWatcher, InbandCueReader
 import media
 
 _live_channels = {}
@@ -111,6 +112,8 @@ def build_live_hls_command(
     preview_path: Optional[str] = None,
     preview_height: int = 270,
     preview_interval: float = 2.0,
+    copy_ts: bool = False,
+    scte35_out: Optional[str] = None,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
 
@@ -135,6 +138,11 @@ def build_live_hls_command(
     `preview_path` adds a thumbnail of the input picture (before deinterlace and scaling),
     rewritten every `preview_interval` seconds from the same decode: no second connection
     to the input, a few kilobytes on disk.
+
+    `copy_ts` keeps the input's timestamps on the output (-copyts, no mux delay), so ad
+    markers read from the input land on the output segment with the same PTS.
+    `scte35_out` writes the input's SCTE-35 data stream, raw, to that path (a FIFO read by
+    live_input_cues.InbandCueReader).
     """
     num = len(variants)
     has_audio = True if resolved is None else bool(resolved.get("has_audio"))
@@ -172,6 +180,8 @@ def build_live_hls_command(
     filter_complex = "; ".join(filter_parts)
 
     cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "warning"]
+    if copy_ts:
+        cmd.append("-copyts")
 
     # Read the input at its native frame rate. This is essential for a LIVE
     # output: without -re, a file or VOD playlist is transcoded as fast as the
@@ -325,6 +335,8 @@ def build_live_hls_command(
     # the init segment, so a Windows path would leave the init in the process
     # CWD (init 404). Bare names + cwd fixes it on every OS. TS output keeps the
     # existing absolute paths (no init segment, so it is unaffected).
+    if copy_ts:
+        cmd.extend(["-muxdelay", "0", "-muxpreload", "0"])
     if use_av1:
         seg_ext = _av1_segment_ext(variants)
         variant_playlist = "live_%v.m3u8"
@@ -353,7 +365,14 @@ def build_live_hls_command(
         ])
 
     cmd.append(variant_playlist)
-    return cmd + preview_output_args("[vprevout]", preview_path)
+    return cmd + preview_output_args("[vprevout]", preview_path) + scte35_output_args(scte35_out)
+
+
+def scte35_output_args(path: Optional[str]) -> List[str]:
+    """The input's first SCTE-35 data stream, unchanged, as raw sections."""
+    if not path:
+        return []
+    return ["-map", "0:d:0", "-c:d", "copy", "-f", "data", path]
 
 
 def preview_filter(src: str, dst: str, height: int = 270, interval: float = 2.0) -> str:
@@ -388,8 +407,18 @@ def _needs_probe(cfg: dict) -> bool:
     return False
 
 
+def _carries_ts(url: str, input_type: str) -> bool:
+    """Inputs whose SCTE-35 (if any) arrives in an MPEG-TS PID FFmpeg can hand over:
+    SRT, UDP, RTP and TS over HTTP. RTMP (FLV) has none; HLS markers are read from the
+    playlist instead."""
+    u = (url or "").lower()
+    if u.startswith(("srt://", "udp://", "rtp://")):
+        return True
+    return (input_type or "").upper() not in ("HLS", "RTMP") and u.split("?", 1)[0].endswith(".ts")
+
+
 def resolve_live_params(cfg: dict, source_url: str, log=logging.info,
-                        audio_url: Optional[str] = None) -> dict:
+                        audio_url: Optional[str] = None, force_probe: bool = False) -> dict:
     """Probe the input and resolve every follow-source value for the live command.
 
     Raises media.ResolveError when a value that must follow the source cannot be read.
@@ -398,7 +427,7 @@ def resolve_live_params(cfg: dict, source_url: str, log=logging.info,
     opts = {k: cfg[k] for k in LIVE_OPTION_KEYS if k in cfg}
     push_input = str(source_url).lower().startswith(("rtmp://", "rtmps://", "srt://", "udp://", "rtsp://"))
     try:
-        if push_input and not _needs_probe(cfg):
+        if push_input and not _needs_probe(cfg) and not force_probe:
             # A live push source may accept a single connection: do not spend it on a probe
             # when every rendition has fixed values.
             raise media.ResolveError("not probed (fixed ladder on a live push input)")
@@ -521,6 +550,9 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     source_url = resolution.get("url") or input_url
     audio_url = resolution.get("audio_url")
     preview_path = os.path.join(tmp_dir, PREVIEW_FILE)
+    ad_cfg = live_cues.normalize(channel_config.get("ad_markers"))
+    passthrough = output_type == "HLS" and ad_cfg["input"] == "passthrough"
+    scte35_fifo = None
 
     # Looping only applies to a source that actually ends.
     loop_requested = bool(channel_config.get("loop_input", False))
@@ -557,14 +589,20 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         try:
             resolved = resolve_live_params(channel_config, source_url,
                                            log=lambda m: logging.info(f"[LIVE:{name}] {m}"),
-                                           audio_url=audio_url)
+                                           audio_url=audio_url,
+                                           force_probe=passthrough and _carries_ts(source_url, input_type))
         except (media.ResolveError, ValueError) as e:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": str(e)}
         logging.info(f"[LIVE:{name}] Resolved rungs: " + ", ".join(
             f"{r['name']} {r['width']}x{r['height']}@{media.fps_str(r['fps'])} gop={r['gop_frames']} "
             f"{r['pix_fmt']}" for r in resolved["rungs"]))
+        if passthrough and resolved["probe"].get("has_scte35") and _carries_ts(source_url, input_type):
+            scte35_fifo = os.path.join(tmp_dir, "scte35.fifo")
+            logging.info(f"[LIVE:{name}] The input carries SCTE-35: in-band markers are passed through")
         ffmpeg_cmd = build_live_hls_command(
+            copy_ts=passthrough,
+            scte35_out=scte35_fifo,
             input_url=source_url,
             output_dir=output_dir,
             variants=resolved["rungs"],
@@ -610,6 +648,20 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": f"The output could not be set up: {e}"}
 
+    watcher = inband = None
+    if output_type == "HLS" and passthrough:
+        log_cue = lambda m: logging.info(f"[LIVE:{name}] {m}")  # noqa: E731
+        try:
+            if looks_like_hls(source_url, input_type):
+                from safety import check_input_url
+                watcher = ManifestCueWatcher(source_url, cues, ad_cfg["triggers"], log=log_cue,
+                                             guard=lambda u: check_input_url(u, "Segment URL")).start()
+                logging.info(f"[LIVE:{name}] Reading ad markers from the input playlist")
+            if scte35_fifo:
+                inband = InbandCueReader(scte35_fifo, cues, ad_cfg["triggers"], log=log_cue).start()
+        except Exception as e:
+            logging.error(f"[LIVE:{name}] Input ad markers could not be read: {e}")
+
     # For fMP4/AV1 output we use bare filenames, so run ffmpeg with cwd=output
     # dir (see build_live_hls_command) — this keeps the init segment and media
     # segments together regardless of OS path separators.
@@ -624,7 +676,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
     except Exception as e:
         logging.error(f"[LIVE:{name}] FFmpeg could not start: {e}")
-        _stop_watchers({"publisher": publisher})
+        _stop_watchers({"publisher": publisher, "cue_watcher": watcher, "inband": inband})
         shutil.rmtree(tmp_dir, ignore_errors=True)
         _channel_log_paths.pop(channel_id, None)
         return {"success": False, "error": f"FFmpeg could not start: {e}"}
@@ -639,6 +691,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "channel_config": channel_config,
         "publisher": publisher,
         "cues": cues,
+        "cue_watcher": watcher,
+        "inband": inband,
         "s3_client": s3_client,
         "started_at": datetime.utcnow().isoformat(),
         "status": "RUNNING",
@@ -706,6 +760,12 @@ def _build_live_playback_url(config: dict) -> str:
 def _stop_watchers(pinfo: dict):
     """Stop the publisher after one last pass, so the final segment and the final playlist
     reach the destination before the staging directory is deleted."""
+    for key in ("cue_watcher", "inband"):
+        if pinfo.get(key) is not None:
+            try:
+                pinfo[key].stop()
+            except Exception as e:
+                logging.warning(f"{key} stop error: {e}")
     pub = pinfo.get("publisher")
     if pub is not None:
         try:
