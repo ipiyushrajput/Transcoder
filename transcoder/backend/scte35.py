@@ -335,3 +335,59 @@ def ts_packets(section: bytes, pid: int, continuity: int = 0) -> List[bytes]:
         packets.append(head + chunk + b"\xff" * (184 - len(chunk)))
         cc, first = cc + 1, False
     return packets
+
+
+def inject_into_segment(path: str, sections: List[bytes], pid: int = 0x1F4, continuity: int = 0) -> int:
+    """Put `sections` into a finished TS segment on `pid`, right after its first PMT, and
+    declare the PID in the PMT (ts_pmt). Returns the next continuity counter for the PID.
+    A file that is not plain MPEG-TS is left alone."""
+    import os
+    import ts_pmt
+    result = ts_pmt.add_scte35_pid(path, pid)
+    if result.startswith("skipped") or not sections:
+        return continuity
+    with open(path, "rb") as f:
+        data = f.read()
+    pmt_pid, at = None, None
+    for i in range(0, len(data) - 187, 188):
+        pkt = data[i:i + 188]
+        p = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        if p == 0 and pmt_pid is None and pkt[1] & 0x40:
+            off = 5 + pkt[4] if (pkt[3] >> 4) & 0x3 == 3 else 4
+            sec = pkt[off + 1 + pkt[off]:]
+            pmt_pid = ((sec[10] & 0x1F) << 8) | sec[11]
+        elif pmt_pid is not None and p == pmt_pid:
+            at = i + 188
+            break
+    if at is None:
+        return continuity
+    packets = []
+    for s in sections:
+        pk = ts_packets(s, pid, continuity)
+        continuity = (continuity + len(pk)) & 0x0F
+        packets.extend(pk)
+    tmp = f"{path}.scte.tmp"
+    with open(tmp, "wb") as f:
+        f.write(data[:at] + b"".join(packets) + data[at:])
+    os.replace(tmp, path)
+    return continuity
+
+
+class InbandWriter:
+    """Segment hook for the live publisher: declares the SCTE-35 PID in every TS segment's
+    PMT and writes the break messages the cue engine decided for that segment (info
+    ['scte35']) into it. MediaPackage reads ad markers from this in-band data."""
+
+    def __init__(self, pid: int = 0x1F4):
+        self.pid = pid
+        self._cc = {}
+        self.written = 0
+
+    def __call__(self, info: dict) -> None:
+        path = info.get("path") or ""
+        if not path.endswith(".ts"):
+            return
+        sections = info.get("scte35") or []
+        key = info.get("variant")
+        self._cc[key] = inject_into_segment(path, sections, self.pid, self._cc.get(key, 0))
+        self.written += len(sections)

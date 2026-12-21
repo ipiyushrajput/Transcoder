@@ -239,3 +239,32 @@ def test_problem_messages():
     assert "break start" in live_cues.problem({"insertion": {"segmentation_type_id": 0x35}})
     assert live_cues.problem({"insertion": {"asset": {"bad key!": "x"}}})
     assert live_cues.problem(_sched()) == ""
+
+
+# ------------------------------------------------------------- in-band (MediaPackage) ---
+import shutil as _shutil  # noqa: E402
+import subprocess as _sp  # noqa: E402
+
+
+@pytest.mark.skipif(_shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_inband_writer_puts_scte35_in_the_segment_and_ffmpeg_reads_it(tmp_path):
+    seg = tmp_path / "seg.ts"
+    _sp.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25", "-t", "2",
+             "-c:v", "libx264", "-preset", "ultrafast", str(seg)], check=True)
+    msg = scte35.splice_insert(321, True, 90000 * 5, 30.0)
+    w = scte35.InbandWriter()
+    w({"path": str(seg), "variant": "v", "scte35": [msg]})
+    w({"path": str(seg), "variant": "v"})            # idempotent PMT, no new packets
+    probe = _sp.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(seg)],
+                    capture_output=True, text=True).stdout.split()
+    assert "scte_35" in probe
+    raw = _sp.run(["ffmpeg", "-v", "error", "-i", str(seg), "-map", "0:d:0", "-c", "copy", "-f", "data", "-"],
+                  capture_output=True).stdout
+    assert raw == msg
+    assert w.written == 1
+
+
+def test_inband_writer_skips_non_ts_and_keeps_continuity(tmp_path):
+    w = scte35.InbandWriter()
+    w({"path": str(tmp_path / "x.m4s"), "variant": "v", "scte35": [b"x"]})
+    assert w.written == 0

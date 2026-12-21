@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from s3_uploader import build_s3_client, effective_s3_location, s3_playback_url
 from live_publisher import LivePublisher, S3Sink, MediaPackageSink, LocalSink
 import live_cues
+import scte35
 from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
 from hls_input import resolve_live_input, should_loop, looks_like_hls
@@ -638,7 +639,13 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             sink, where = _build_sink(channel_config, dest, name)
             if isinstance(sink, S3Sink):
                 s3_client = sink.client
+            # MediaPackage reads ad markers from SCTE-35 inside the segments; other
+            # destinations get it too once ad markers are in use (downstream packagers).
+            hook = None
+            if dest == "MEDIAPACKAGE" or live_cues.is_active(channel_config.get("ad_markers")):
+                hook = scte35.InbandWriter()
             publisher = LivePublisher(output_dir, sink, master_name=f"{master_filename}.m3u8", tagger=cues,
+                                      segment_hook=hook,
                                       log=lambda m: logging.warning(f"[LIVE:{name}] {m}")).start()
             logging.info(f"[LIVE:{name}] Publishing to {where} (segments removed here once sent)")
         except Exception as e:
