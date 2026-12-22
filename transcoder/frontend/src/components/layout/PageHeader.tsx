@@ -8,6 +8,7 @@
 import type { ReactNode } from 'react'
 import { cx } from '../ui'
 import { IconArrowLeft } from '../ui/icons'
+import { ThemeToggle } from '../ThemeToggle'
 
 export function PageHeader({
   title,
@@ -25,8 +26,8 @@ export function PageHeader({
   backLabel?: string
 }) {
   return (
-    <header className="sticky top-0 z-20 border-b border-surface-line bg-white">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3.5 sm:px-6 sm:py-4">
+    <header className="sticky top-0 z-20 border-b border-surface-line bg-surface">
+      <div className="relative flex flex-wrap items-center gap-x-4 gap-y-2 py-3.5 pl-4 pr-16 sm:px-6 sm:py-4">
         {onBack && (
           <button
             type="button"
@@ -46,6 +47,9 @@ export function PageHeader({
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end sm:gap-3">
           {actions}
           {status}
+        </div>
+        <div className="absolute right-4 top-3.5 sm:static">
+          <ThemeToggle />
         </div>
       </div>
     </header>

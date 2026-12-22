@@ -52,7 +52,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink/40 px-4 py-10"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#0B1020]/40 dark:bg-black/60 px-4 py-10"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose()
       }}
