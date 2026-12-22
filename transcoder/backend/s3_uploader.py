@@ -205,6 +205,8 @@ def s3_path_problem(path: str) -> str:
         if not part or part in (".", "..") or not _S3_SEGMENT.match(part):
             return ("The S3 path may contain only letters, digits, '.', '-', '_' and '/' "
                     "between non-empty names.")
+    if "_overlay-assets" in parts:
+        return "That S3 path is reserved for overlay images."
     if len(parts) > 10:
         return "The S3 path is too deep (at most 10 levels)."
     return ""

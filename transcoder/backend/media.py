@@ -223,6 +223,10 @@ def probe_media(url: str, detect_interlace: bool = True) -> Dict[str, Any]:
     except (TypeError, ValueError):
         info["duration"] = 0.0
     try:
+        info["start_time"] = float(fmt.get("start_time"))
+    except (TypeError, ValueError):
+        info["start_time"] = None
+    try:
         info["size_bytes"] = int(fmt.get("size") or 0)
     except (TypeError, ValueError):
         info["size_bytes"] = 0

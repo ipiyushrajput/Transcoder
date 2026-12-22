@@ -34,6 +34,7 @@ _MAX_CONSECUTIVE_FAST_RESTARTS = 5
 _RESTART_BACKOFF_SECONDS = 2.0
 
 PREVIEW_FILE = "preview.jpg"
+OUTPUT_PREVIEW_FILE = "preview_output.jpg"
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _LOGS_DIR = str(get_settings().log_dir)
@@ -117,6 +118,8 @@ def build_live_hls_command(
     scte35_out: Optional[str] = None,
     captions: Optional[dict] = None,
     advanced: Optional[dict] = None,
+    overlay_slots=None,
+    output_preview_path: Optional[str] = None,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
 
@@ -153,6 +156,8 @@ def build_live_hls_command(
     `advanced` (advanced_options.resolve(..., "live")): encoder, audio, packaging and input
     settings; their defaults give the command this builder always produced.
     """
+    # Overlay slots (live_overlays.LiveOverlays) sit between the scaled rung and its encoder;
+    # `output_preview_path` is a thumbnail of what comes out of them.
     import advanced_options as ao
     adv = advanced if advanced is not None else ao.resolve({}, "live")
     num = len(variants)
@@ -174,7 +179,17 @@ def build_live_hls_command(
         repack = ",ccrepack" if (captions or {}).get("keep") and (captions or {}).get("repack", True) else ""
         for i, v in enumerate(variants):
             filter_parts.append(
-                f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}{repack}[v{i}out]")
+                f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}{repack}"
+                + (f"[vr{i}]" if overlay_slots else f"[v{i}out]"))
+        if overlay_slots:
+            shown = None
+            if output_preview_path:
+                # The smallest rendition the thumbnail does not have to enlarge.
+                big = [i for i, v in enumerate(variants) if v["height"] >= preview_height]
+                shown = min(big or range(num), key=lambda i: variants[i]["height"] if big else -variants[i]["height"])
+            filter_parts += overlay_slots.chains(variants, 2 if audio_url else 1, shown)
+            if shown is not None:
+                filter_parts.append(preview_filter("[vfinal]", "[vfinalout]", preview_height, preview_interval))
     else:
         filter_parts = [f"[0:v]split={outs}{split_labels}"]
         for i, v in enumerate(variants):
@@ -228,6 +243,8 @@ def build_live_hls_command(
         if loop_input:
             cmd.extend(["-stream_loop", "-1"])
         cmd.extend(["-i", audio_url])
+    if overlay_slots:
+        cmd.extend(overlay_slots.inputs())
     cmd.extend(["-filter_complex", filter_complex])
 
     audio_opts = (resolved or {}).get("audio") or {}
@@ -394,7 +411,9 @@ def build_live_hls_command(
         ])
 
     cmd.append(variant_playlist)
-    return cmd + preview_output_args("[vprevout]", preview_path) + scte35_output_args(scte35_out)
+    return (cmd + preview_output_args("[vprevout]", preview_path)
+            + (preview_output_args("[vfinalout]", output_preview_path) if overlay_slots else [])
+            + scte35_output_args(scte35_out))
 
 
 def _input_options(adv: dict, url: str, input_type: str) -> List[str]:
@@ -437,7 +456,8 @@ def preview_output_args(label: str, preview_path: Optional[str]) -> List[str]:
 
 
 LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
-                    "audio_sample_rate", "audio_channels", "ad_markers", "captions", "advanced")
+                    "audio_sample_rate", "audio_channels", "ad_markers", "captions", "advanced",
+                    "overlays", "overlays_on_air")
 
 
 def _needs_probe(cfg: dict) -> bool:
@@ -604,6 +624,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     source_url = resolution.get("url") or input_url
     audio_url = resolution.get("audio_url")
     preview_path = os.path.join(tmp_dir, PREVIEW_FILE)
+    slots = build_cmd = None
     import advanced_options
     adv_live = advanced_options.resolve(channel_config.get("advanced"), "live")
     ad_cfg = live_cues.normalize(channel_config.get("ad_markers"))
@@ -656,7 +677,20 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         if passthrough and resolved["probe"].get("has_scte35") and _carries_ts(source_url, input_type):
             scte35_fifo = os.path.join(tmp_dir, "scte35.fifo")
             logging.info(f"[LIVE:{name}] The input carries SCTE-35: in-band markers are passed through")
-        ffmpeg_cmd = build_live_hls_command(
+        if channel_config.get("overlays") or channel_config.get("overlays_on_air"):
+            from live_overlays import LiveOverlays
+            try:
+                slots = LiveOverlays(channel_config.get("overlays"), resolved["rungs"], resolved["probe"], tmp_dir,
+                                     start_time=(resolved["probe"].get("start_time") or 0.0) if passthrough else None,
+                                     log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+            except Exception as e:
+                logging.exception(f"[LIVE:{name}] Overlays could not be prepared")
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return {"success": False, "error": f"The overlays could not be prepared: {e}"}
+        # Built again for a loop relaunch: all-time overlays are part of the graph.
+        build_cmd = lambda: build_live_hls_command(  # noqa: E731
+            overlay_slots=slots,
+            output_preview_path=os.path.join(tmp_dir, OUTPUT_PREVIEW_FILE) if slots else None,
             copy_ts=passthrough,
             scte35_out=scte35_fifo,
             captions=resolved.get("captions"),
@@ -677,6 +711,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             audio_url=audio_url,
             preview_path=preview_path,
         )
+        ffmpeg_cmd = build_cmd()
 
     safe_name = _sanitize_filename(name)
     # The id is part of the name: two channels with the same name never share a log.
@@ -702,6 +737,13 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             hook = None
             if dest == "MEDIAPACKAGE" or live_cues.is_active(channel_config.get("ad_markers")):
                 hook = scte35.InbandWriter()
+            if slots:
+                write_scte = hook
+
+                def hook(info, write=write_scte):
+                    slots.segment(info)
+                    if write:
+                        write(info)
             cc_plan = (resolved or {}).get("captions") if output_type == "HLS" else None
             master_filter = None
             if cc_plan and cc_plan.get("signal") and cc_plan.get("name"):
@@ -744,10 +786,10 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         # Append mode (O_APPEND): after logrotate's copytruncate FFmpeg writes at the new end
         # of the file instead of its old offset (which left the file full of NUL bytes).
         with open(log_path, "a") as log_f:
-            process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
+            process = (slots.spawn if slots else subprocess.Popen)(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
     except Exception as e:
         logging.error(f"[LIVE:{name}] FFmpeg could not start: {e}")
-        _stop_watchers({"publisher": publisher, "cue_watcher": watcher, "inband": inband})
+        _stop_watchers({"publisher": publisher, "cue_watcher": watcher, "inband": inband, "overlays": slots})
         shutil.rmtree(tmp_dir, ignore_errors=True)
         _channel_log_paths.pop(channel_id, None)
         return {"success": False, "error": f"FFmpeg could not start: {e}"}
@@ -780,6 +822,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "audio_url": audio_url,
         "selected_variant": resolution.get("selected_variant"),
         "preview_path": preview_path,
+        "overlays": slots,
+        "build_cmd": build_cmd,
     }
 
     if db_update_callback:
@@ -831,7 +875,7 @@ def _build_live_playback_url(config: dict) -> str:
 def _stop_watchers(pinfo: dict):
     """Stop the publisher after one last pass, so the final segment and the final playlist
     reach the destination before the staging directory is deleted."""
-    for key in ("cue_watcher", "inband"):
+    for key in ("cue_watcher", "inband", "overlays"):
         if pinfo.get(key) is not None:
             try:
                 pinfo[key].stop()
@@ -863,8 +907,11 @@ def _relaunch_ffmpeg(pinfo: dict, name: str):
         log_f.write(f"\n--- Loop restart #{pinfo['restart_count']} "
                     f"{datetime.utcnow().isoformat()} ---\n")
         log_f.flush()
-        return subprocess.Popen(pinfo["ffmpeg_cmd"], stdout=log_f, stderr=log_f,
-                                cwd=pinfo.get("ffmpeg_cwd"))
+        slots = pinfo.get("overlays")
+        if slots:
+            pinfo["ffmpeg_cmd"] = pinfo["build_cmd"]()
+        return (slots.spawn if slots else subprocess.Popen)(pinfo["ffmpeg_cmd"], stdout=log_f, stderr=log_f,
+                                                            cwd=pinfo.get("ffmpeg_cwd"))
 
 
 def _monitor_live_channel(channel_id: str, db_update_callback=None):
@@ -1058,7 +1105,20 @@ def get_live_channel_status(channel_id: str) -> dict:
         "selected_variant": _variant_summary(pinfo.get("selected_variant")),
         "preview": bool(pinfo.get("preview_path")),
         "ad_markers": pinfo["cues"].status() if pinfo.get("cues") else None,
+        "overlays": pinfo["overlays"].status() if pinfo.get("overlays") else None,
     }
+
+
+def live_overlays_of(channel_id: str):
+    """The overlay controller of a channel running here, or None."""
+    return (_live_channels.get(channel_id) or {}).get("overlays")
+
+
+def set_live_overlays(channel_id: str, items: list) -> None:
+    """Apply a new overlay list to a running channel, and keep it for its next restart."""
+    pinfo = _live_channels[channel_id]
+    pinfo["overlays"].update(items)
+    pinfo["channel_config"]["overlays"] = items
 
 
 def live_cue(channel_id: str, action: str, duration=None) -> dict:
@@ -1092,10 +1152,12 @@ def _variant_summary(v: Optional[dict]) -> Optional[dict]:
     return {k: v.get(k) for k in ("resolution", "bandwidth", "frame_rate", "codecs")}
 
 
-def get_live_preview(channel_id: str) -> Optional[dict]:
+def get_live_preview(channel_id: str, output: bool = False) -> Optional[dict]:
     """The latest input thumbnail of a running channel: {'path', 'age'} or None."""
     pinfo = _live_channels.get(channel_id)
     path = (pinfo or {}).get("preview_path")
+    if path and output:
+        path = os.path.join(os.path.dirname(path), OUTPUT_PREVIEW_FILE)
     if not path:
         return None
     try:

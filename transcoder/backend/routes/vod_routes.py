@@ -23,7 +23,7 @@ from vod_transcoder import (get_vod_job_status, list_active_vod_jobs, queued_cou
 vod_bp = Blueprint("vod", __name__, url_prefix="/api/vod")
 
 VIDEO_CODECS = ("libx264", "libx265", "libsvtav1", "libaom-av1", "librav1e")
-JOB_OPTION_KEYS = ("advanced", "deinterlace", "aspect_mode", "output_aspect", "color", "audio_sample_rate",
+JOB_OPTION_KEYS = ("advanced", "overlays", "deinterlace", "aspect_mode", "output_aspect", "color", "audio_sample_rate",
                    "audio_channels", "loudnorm_enabled", "loudnorm_i", "loudnorm_lra",
                    "loudnorm_tp", "thumbnails_enabled", "scte35_pid_in_pmt", "scte35_pid")
 # Variant keys with their own DB column; everything else goes to job_variants.options_json.
@@ -418,6 +418,16 @@ def start_job():
             data["local_path"] = confine_output_path(data.get("local_path", ""), data.get("name", ""))
         except UnsafeRequest as e:
             return jsonify({"error": str(e)}), 400
+
+    if data.get("overlays"):
+        import overlay_assets
+        import overlays
+        ov_error = overlays.problem(data["overlays"], "vod")
+        if not ov_error:
+            data["overlays"] = overlays.clean(data["overlays"])
+            ov_error = overlay_assets.missing(data["overlays"])
+        if ov_error:
+            return jsonify({"error": ov_error}), 400
 
     space_error = ensure_free_space()
     if space_error:

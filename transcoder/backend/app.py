@@ -20,6 +20,17 @@ def create_app(settings=None, init_database: bool = True) -> Flask:
     configure_logging(s)
 
     app = Flask(__name__)
+    from routes.overlay_routes import UPLOAD_LIMIT, UPLOAD_PATH
+
+    class ApiRequest(app.request_class):
+        """MAX_REQUEST_MB everywhere but the overlay image upload, which has its own limit."""
+        @property
+        def max_content_length(self):
+            if self.method == "POST" and self.path == UPLOAD_PATH:
+                return UPLOAD_LIMIT
+            return super().max_content_length
+
+    app.request_class = ApiRequest
     # nginx sits in front: trust exactly one hop of X-Forwarded-For/Proto/Host/Prefix so
     # request.remote_addr and generated URLs reflect the browser, not nginx.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
@@ -38,6 +49,7 @@ def create_app(settings=None, init_database: bool = True) -> Flask:
 
     from routes.vod_routes import vod_bp
     from routes.live_routes import live_bp
+    from routes.overlay_routes import overlay_bp
     from routes.common_routes import common_bp
     from routes.health_routes import health_bp
 
@@ -45,6 +57,7 @@ def create_app(settings=None, init_database: bool = True) -> Flask:
     app.register_blueprint(live_bp)
     app.register_blueprint(common_bp)
     app.register_blueprint(health_bp)
+    app.register_blueprint(overlay_bp)
 
     # The Self Serve login for every /api call (off for TRANSCODER_ENV=local). See auth.py.
     import auth
