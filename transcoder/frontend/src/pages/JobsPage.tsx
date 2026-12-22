@@ -15,6 +15,9 @@ import { PageBody, PageHeader } from '../components/layout/PageHeader'
 import { Modal } from '../components/Modal'
 import { LivePreview } from '../components/LivePreview'
 import { LiveAdControls } from '../components/LiveAdControls'
+import { LiveOverlays } from '../components/LiveOverlays'
+import { describeWindow, overlayLabel, overlaysFrom } from '../lib/overlays'
+import { smallestHeight } from '../lib/variant'
 import { describeAdMarkers } from '../lib/adMarkers'
 import {
   Card,
@@ -405,6 +408,27 @@ function JobDetailModal({ jobId, onClose }: { jobId: string | null; onClose: () 
   )
 }
 
+const withOverlays = (job: JobDetail) => {
+  const o = job.options as Record<string, unknown> | null | undefined
+  return !!o?.overlays_on_air || overlaysFrom(o?.overlays).length > 0
+}
+
+/** The input thumbnail and, for a channel with overlays, what viewers get. */
+function LivePictures({ job }: { job: JobDetail }) {
+  const both = withOverlays(job)
+  const [view, setView] = useState<'input' | 'output'>(both ? 'output' : 'input')
+  return (
+    <>
+      <div className="mb-1.5 flex max-w-xl items-center justify-between gap-3">
+        <h3 className="text-card text-ink">{both ? 'Preview' : 'Input preview'}</h3>
+        {both && <SegmentedControl ariaLabel="Preview of" value={view} onChange={setView}
+          options={[{ value: 'input', label: 'Input' }, { value: 'output', label: 'Output' }]} />}
+      </div>
+      <div className="max-w-xl"><LivePreview key={view} channelId={job.job_id} view={view} /></div>
+    </>
+  )
+}
+
 function JobDetailBody({ job }: { job: JobDetail }) {
   return (
     <div className="space-y-4">
@@ -416,8 +440,13 @@ function JobDetailBody({ job }: { job: JobDetail }) {
       )}
       {job.type === 'LIVE' && job.status === 'RUNNING' && (
         <section>
-          <h3 className="mb-1.5 text-card text-ink">Input preview</h3>
-          <div className="max-w-xl"><LivePreview channelId={job.job_id} /></div>
+          <LivePictures job={job} />
+        </section>
+      )}
+      {job.type === 'LIVE' && job.status === 'RUNNING' && withOverlays(job) && (
+        <section className="border-t border-surface-line pt-3">
+          <h3 className="mb-1.5 text-card text-ink">Overlays</h3>
+          <LiveOverlays channelId={job.job_id} smallest={smallestHeight(job.variants ?? [])} />
         </section>
       )}
       {job.type === 'LIVE' && job.status === 'RUNNING' && job.output_type === 'HLS' && (
@@ -474,6 +503,13 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           <Row label="Colour tags" value={job.options.color} />
           <Row label="Audio sample rate" value={job.options.audio_sample_rate} />
           <Row label="Audio channels" value={job.options.audio_channels} />
+          {!(job.type === 'LIVE' && job.status === 'RUNNING') && overlaysFrom((job.options as Record<string, unknown>).overlays).length > 0 && (
+            <Row label="Overlays" value={
+              <ul>{overlaysFrom((job.options as Record<string, unknown>).overlays).map((o) => (
+                <li key={o.id}>{overlayLabel(o.type)}: {describeWindow(o, job.type === 'LIVE' ? 'live' : 'vod')}</li>
+              ))}</ul>
+            } />
+          )}
           {job.type === 'LIVE' && (job.options as Record<string, unknown>).ad_markers != null && (
             <Row label="Ad markers" value={describeAdMarkers((job.options as Record<string, unknown>).ad_markers)} />
           )}

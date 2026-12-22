@@ -252,7 +252,7 @@ export interface LiveOutputForm {
 export type VodFormPayload = { name: string; variants: Variant[] } & VodInputForm & VodOutputForm &
   EsamForm & EncodeOptions & VodExtras
 export type LiveFormPayload = { name: string; variants: Variant[]; ad_markers?: import('../lib/adMarkers').AdMarkers;
-  captions?: import('../lib/captions').CaptionsForm } &
+  captions?: import('../lib/captions').CaptionsForm; overlays?: import('../lib/overlays').Overlay[]; overlays_on_air?: boolean } &
   LiveInputForm & LiveOutputForm & EncodeOptions
 
 export interface VodPrefill {
@@ -287,6 +287,8 @@ export interface SourceInfo {
   pixFmt?: string
   sampleRate?: number
   channels?: number
+  /** Seconds; 0 or absent when it has no known end. */
+  duration?: number
 }
 
 /** GET /live/status/<id> for a channel running in this process. */
@@ -306,4 +308,6 @@ export interface LiveStatus {
     next_scheduled_in_s: number | null
     breaks_seen: number
   } | null
+  /** Set when the channel was started with overlay slots. */
+  overlays?: { items: import('../lib/overlays').LiveOverlay[] } | null
 }

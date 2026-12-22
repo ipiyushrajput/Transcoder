@@ -318,9 +318,13 @@ class Pipe:
 
 
 @pytest.fixture()
-def live(store, tmp_path):
+def live(store, tmp_path, monkeypatch):
+    import types
+    import live_overlays
     from live_overlays import LiveOverlays
     now = time.time()
+    # A fixed clock: drawing the art takes a while on a busy machine.
+    monkeypatch.setattr(live_overlays, "time", types.SimpleNamespace(time=lambda: now))
 
     def make(items):
         c = LiveOverlays(items, RUNGS, {}, str(tmp_path / "ch"), log=lambda m: None)

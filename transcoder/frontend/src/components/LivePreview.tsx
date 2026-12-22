@@ -8,7 +8,7 @@ import { API_BASE } from '../api/client'
 import { IconRefresh } from './ui/icons'
 import { previewState, PREVIEW_INTERVAL_MS, PREVIEW_MAX_MS } from '../lib/preview'
 
-export function LivePreview({ channelId }: { channelId: string }) {
+export function LivePreview({ channelId, view = 'input' }: { channelId: string; view?: 'input' | 'output' }) {
   const [src, setSrc] = useState<string | null>(null)
   const [age, setAge] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -24,7 +24,7 @@ export function LivePreview({ channelId }: { channelId: string }) {
       setNow(Date.now())
       if (document.hidden) return
       try {
-        const r = await fetch(`${API_BASE}/live/${encodeURIComponent(channelId)}/preview.jpg?t=${Date.now()}`,
+        const r = await fetch(`${API_BASE}/live/${encodeURIComponent(channelId)}/preview.jpg?view=${view}&t=${Date.now()}`,
           { credentials: 'same-origin', cache: 'no-store' })
         if (!r.ok) {
           if (!cancelled) setError(r.status === 404 ? 'Waiting for the first frame' : `Preview unavailable (HTTP ${r.status})`)
@@ -48,17 +48,17 @@ export function LivePreview({ channelId }: { channelId: string }) {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [channelId, expired, startedAt])
+  }, [channelId, view, expired, startedAt])
 
   useEffect(() => () => {
     if (urlRef.current) URL.revokeObjectURL(urlRef.current)
   }, [])
 
-  const state = previewState({ hasFrame: !!src, age, error, expired })
+  const state = previewState({ hasFrame: !!src, age, error, expired, view })
   return (
     <div className="space-y-1.5">
       <div className="relative overflow-hidden rounded-tile border border-surface-line bg-black" style={{ aspectRatio: '16 / 9' }}>
-        {src && <img src={src} alt="Live input preview" className={state.dim ? 'h-full w-full object-contain opacity-40' : 'h-full w-full object-contain'} />}
+        {src && <img src={src} alt={`Live ${view} preview`} className={state.dim ? 'h-full w-full object-contain opacity-40' : 'h-full w-full object-contain'} />}
         {state.overlay && (
           <div className="absolute inset-0 flex items-center justify-center p-3 text-center text-small text-white">
             {state.overlay}

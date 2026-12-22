@@ -11,6 +11,8 @@ import { EncodingOptions } from '../components/EncodingOptions'
 import { AdMarkersCard } from '../components/AdMarkersCard'
 import { AD_DEFAULTS, adMarkersProblems, type AdMarkers } from '../lib/adMarkers'
 import { AdvancedSettings } from '../components/AdvancedSettings'
+import { OverlaysCard } from '../components/OverlaysCard'
+import { overlayProblem, overlaysFrom, type Overlay } from '../lib/overlays'
 import { advancedFrom, type AdvancedValues } from '../lib/advanced'
 import { CAPTION_CHANNELS, CAPTION_DEFAULTS, CAPTION_MODES, captionsProblem, type CaptionsForm } from '../lib/captions'
 import { CollapsibleCard } from '../components/CollapsibleCard'
@@ -23,7 +25,7 @@ import { IconLive, IconRefresh } from '../components/ui/icons'
 import { shortId } from '../lib/format'
 import { useAllowedDestinations, useKeepDestinationAllowed } from '../lib/destinations'
 import { guardUnsaved, leaveForJobs, readParam } from '../lib/nav'
-import { sourceInfoFromProbe } from '../lib/variant'
+import { smallestHeight, sourceInfoFromProbe } from '../lib/variant'
 import {
   buildLivePrefill,
   DEFAULT_ENCODE_OPTIONS,
@@ -37,7 +39,7 @@ import {
 
 const DEST_LABEL: Record<string, string> = { LOCAL: 'Server directory', S3: 'Amazon S3', MEDIAPACKAGE: 'MediaPackage' }
 
-type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers' | 'captions', string>>
+type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers' | 'captions' | 'overlays', string>>
 
 export function LivePage() {
   const [input, setInput] = useState<LiveInputForm>(LIVE_DEFAULT_INPUT)
@@ -47,6 +49,9 @@ export function LivePage() {
   const [adMarkers, setAdMarkers] = useState<AdMarkers>(AD_DEFAULTS)
   const [captions, setCaptions] = useState<CaptionsForm>(CAPTION_DEFAULTS)
   const [advanced, setAdvanced] = useState<AdvancedValues>({})
+  const [overlays, setOverlays] = useState<Overlay[]>([])
+  const [overlaysOnAir, setOverlaysOnAir] = useState(false)
+  const [overlayDraft, setOverlayDraft] = useState(false)
   const [source, setSource] = useState<SourceInfo | null>(null)
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
@@ -57,7 +62,7 @@ export function LivePage() {
   const [loading, setLoading] = useState(false)
   const [saved, setSaved] = useState(false)
 
-  const current = JSON.stringify([input, output, variants, options, adMarkers, captions, advanced])
+  const current = JSON.stringify([input, output, variants, options, adMarkers, captions, advanced, overlays, overlaysOnAir])
   const baseline = useRef(current)
   const dirty = !saved && current !== baseline.current
   useEffect(() => guardUnsaved(dirty), [dirty])
@@ -80,7 +85,13 @@ export function LivePage() {
         setCaptions(p.captions)
         const adv = advancedFrom((job.options as Record<string, unknown> | null)?.advanced)
         setAdvanced(adv)
-        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers, p.captions, adv])
+        // What has already aired is not offered again.
+        const ovs = overlaysFrom((job.options as Record<string, unknown> | null)?.overlays)
+          .filter((o) => o.all_time || Date.parse(String(o.end)) > Date.now())
+        const onAir = !!(job.options as Record<string, unknown> | null)?.overlays_on_air
+        setOverlays(ovs)
+        setOverlaysOnAir(onAir)
+        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers, p.captions, adv, ovs, onAir])
         if (p.mode === 'edit' && p.jobId) {
           setEdit({ jobId: p.jobId, wasRunning: p.wasRunning, passwordSet: p.passwordSet })
         } else {
@@ -100,12 +111,14 @@ export function LivePage() {
     setAdMarkers(AD_DEFAULTS)
     setCaptions(CAPTION_DEFAULTS)
     setAdvanced({})
+    setOverlays([])
+    setOverlaysOnAir(false)
     setSource(null)
     setErrors({})
     setSubmitError('')
     setEdit(null)
     setCloneNote('')
-    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS, {}])
+    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS, {}, [], false])
     window.history.replaceState(null, '', window.location.pathname)
   }
 
@@ -122,6 +135,11 @@ export function LivePage() {
     if (output.output_type === 'HLS' && adProblems.length) e.ad_markers = adProblems[0]
     const cc = captionsProblem(captions)
     if (cc) e.captions = cc
+    if (output.output_type === 'HLS') {
+      const late = overlays.map((o) => overlayProblem(o, overlays, 'live', null)).find(Boolean)
+      if (overlayDraft) e.overlays = 'Apply or cancel the overlay you are editing'
+      else if (late) e.overlays = `Overlays: ${late}`
+    }
     setErrors(e)
     return Object.keys(e).length === 0
   }
@@ -135,7 +153,7 @@ export function LivePage() {
       ...input,
       ...output,
       ...options,
-      ...(output.output_type === 'HLS' ? { ad_markers: adMarkers, captions } : {}),
+      ...(output.output_type === 'HLS' ? { ad_markers: adMarkers, captions, overlays, overlays_on_air: overlaysOnAir || overlays.length > 0 } : {}),
       ...(Object.keys(advanced).length ? { advanced } : {}),
       variants,
     }
@@ -242,7 +260,11 @@ export function LivePage() {
           </div>
         </CollapsibleCard>
 
-        <CollapsibleCard step={2} title="Output">
+        <OverlaysCard step={2} kind="live" value={overlays} onChange={setOverlays} smallest={smallestHeight(variants)}
+          onAir={overlaysOnAir} onOnAir={setOverlaysOnAir} onDraft={setOverlayDraft}
+          disabled={isHls ? undefined : 'An RTMP re-stream copies the video as it is, so nothing can be drawn on it. Choose HLS to use overlays.'} />
+
+        <CollapsibleCard step={3} title="Output">
           <div>
             <p className="field-label">Format</p>
             <SegmentedControl
@@ -322,7 +344,7 @@ export function LivePage() {
         </CollapsibleCard>
 
         <CollapsibleCard
-          step={3}
+          step={4}
           title="Video & audio"
           status={<span className={variants.length ? 'chip-blue' : 'chip-neutral'}>{variants.length} rendition{variants.length === 1 ? '' : 's'}</span>}
         >
@@ -349,9 +371,9 @@ export function LivePage() {
           )}
         </CollapsibleCard>
 
-        <AdMarkersCard step={4} value={adMarkers} onChange={setAdMarkers} disabled={!isHls} problems={adProblems} />
+        <AdMarkersCard step={5} value={adMarkers} onChange={setAdMarkers} disabled={!isHls} problems={adProblems} />
 
-        <AdvancedSettings kind="live" step={5} value={advanced} onChange={setAdvanced} />
+        <AdvancedSettings kind="live" step={6} value={advanced} onChange={setAdvanced} />
       </PageBody>
 
     </>
