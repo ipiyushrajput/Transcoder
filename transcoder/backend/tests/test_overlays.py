@@ -322,7 +322,7 @@ def live(store, tmp_path, monkeypatch):
     import types
     import live_overlays
     from live_overlays import LiveOverlays
-    now = time.time()
+    now = float(int(time.time()))          # whole seconds: times are kept to the millisecond
     # A fixed clock: drawing the art takes a while on a busy machine.
     monkeypatch.setattr(live_overlays, "time", types.SimpleNamespace(time=lambda: now))
 
