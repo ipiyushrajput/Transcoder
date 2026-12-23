@@ -316,8 +316,9 @@ def validate_input():
     if result.get("busy"):
         return jsonify({"error": result["message"]}), 429
     probe_info = parse_probe_info(result["probe"]) if result.get("probe") else None
+    # An input that cannot be read is an answer, not a bad request to this API.
     return jsonify({"valid": result["valid"], "message": result["message"],
-                    "probe": probe_info}), 200 if result["valid"] else 400
+                    "probe": probe_info, "tracks": result.get("tracks")}), 200
 
 
 # One submission at a time passes the "is there room?" check and is saved and queued, so two

@@ -163,6 +163,11 @@ export interface ValidationResult {
   valid: boolean
   message: string
   probe?: ProbeInfo | null
+  /** Text tracks an HLS master lists. */
+  tracks?: {
+    subtitles: { language: string | null; name: string | null; default: boolean }[]
+    captions: { language: string | null; name: string | null; channel: string | null }[]
+  } | null
 }
 
 export interface StartResult {

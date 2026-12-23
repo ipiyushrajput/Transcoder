@@ -8,27 +8,78 @@ import os
 MAX_REDIRECTS = 5
 
 
+SAMPLE_BYTES = 512 * 1024
+
+
 def _fetch_checked(url, check, unsafe_error):
-    """HEAD (or GET when HEAD is refused) following redirects one hop at a time, checking
-    every target BEFORE it is contacted: requests' own allow_redirects would reach an internal
-    host first and only then let us look at where it went. Returns the final response, or a
-    refusal message."""
+    """GET the URL, following redirects one hop at a time and checking every target BEFORE it
+    is contacted: requests' own allow_redirects would reach an internal host first and only
+    then let us look at where it went. Not HEAD: some origins (channel assembly behind
+    CloudFront, signed URLs) answer HEAD with 403 or 404 for a file that GET serves.
+
+    Returns the final response, or a refusal message. `resp.sample` holds the whole body of a
+    small playlist, else just enough to know the server delivers; the rest is not read."""
     from urllib.parse import urljoin
     current = url
     for _ in range(MAX_REDIRECTS + 1):
-        resp = requests.head(current, timeout=15, allow_redirects=False)
-        if resp.status_code == 405:
-            resp = requests.get(current, timeout=15, allow_redirects=False, stream=True)
+        resp = requests.get(current, timeout=15, allow_redirects=False, stream=True)
+        try:
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                current = urljoin(current, resp.headers["Location"])
+                try:
+                    check(current, "Redirect target")
+                except unsafe_error as e:
+                    return str(e)
+                continue
+            data = b""
+            if resp.status_code < 400:
+                for chunk in resp.iter_content(16384):
+                    data += chunk
+                    if not data.lstrip(b"\xef\xbb\xbf\r\n ").startswith(b"#EXTM3U") or len(data) > SAMPLE_BYTES:
+                        break
+            resp.sample, resp.final_url = data, current
+            return resp
+        finally:
             resp.close()
-        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
-            current = urljoin(current, resp.headers["Location"])
-            try:
-                check(current, "Redirect target")
-            except unsafe_error as e:
-                return str(e)
-            continue
-        return resp
     return f"Too many redirects (more than {MAX_REDIRECTS})."
+
+
+def _http_problem(status: int) -> str:
+    if status == 403:
+        return "Access denied (HTTP 403)"
+    if status == 404:
+        return "File not found (HTTP 404)"
+    return f"HTTP error {status}" if status >= 400 else ""
+
+
+def _check_hls(resp, check, unsafe_error) -> dict:
+    """For an HLS master: that its best variant can be read, and the text tracks it lists.
+    {'problem': str, 'subtitles': [...], 'captions': [...]}; {} when it is not a master."""
+    import hls_input
+    text = resp.sample.decode("utf-8-sig", errors="replace")
+    if not hls_input.is_master_playlist(text):
+        return {}
+    tracks = hls_input.parse_media_renditions(text, resp.final_url)
+    out = {"problem": "",
+           "subtitles": [{"language": t["language"], "name": t["name"], "default": t["default"]}
+                         for t in tracks if t["type"] == "SUBTITLES" and t["url"]],
+           "captions": [{"language": t["language"], "name": t["name"], "channel": t["instream_id"]}
+                        for t in tracks if t["type"] == "CLOSED-CAPTIONS"]}
+    best = hls_input.select_best_variant(hls_input.parse_master_playlist(text, resp.final_url))
+    if best is None:
+        out["problem"] = "The master playlist lists no playable variant"
+        return out
+    try:
+        check(best["url"], "Variant URL")
+        child = _fetch_checked(best["url"], check, unsafe_error)
+        why = child if isinstance(child, str) else _http_problem(child.status_code)
+    except unsafe_error as e:
+        why = str(e)
+    except requests.exceptions.RequestException:
+        why = "cannot connect"
+    if why:
+        out["problem"] = f"The master playlist opens, but its top variant does not: {why}"
+    return out
 
 
 # Probing an input can take up to a minute (HTTP checks + ffprobe). The backend has a small,
@@ -77,15 +128,16 @@ def _validate_input_url(url: str) -> dict:
             if isinstance(resp, str):
                 result["message"] = resp
                 return result
-            if resp.status_code == 403:
-                result["message"] = "Access denied (HTTP 403)"
+            problem = _http_problem(resp.status_code)
+            if problem:
+                result["message"] = problem
                 return result
-            elif resp.status_code == 404:
-                result["message"] = "File not found (HTTP 404)"
+            hls = _check_hls(resp, check_input_url, UnsafeRequest)
+            if hls.get("problem"):
+                result["message"] = hls["problem"]
                 return result
-            elif resp.status_code >= 400:
-                result["message"] = f"HTTP error {resp.status_code}"
-                return result
+            if hls:
+                result["tracks"] = {k: hls[k] for k in ("subtitles", "captions")}
             result["valid"] = True
             result["message"] = "URL is accessible"
         except requests.exceptions.ConnectionError:
@@ -103,7 +155,7 @@ def _validate_input_url(url: str) -> dict:
         result["valid"] = True
         result["message"] = "S3 URL accepted"
 
-    # RTMP / SRT - can't HEAD these, accept as-is
+    # RTMP / SRT - nothing to GET, accept as-is
     elif url.startswith(("rtmp://", "rtmps://", "srt://")):
         result["valid"] = True
         result["message"] = "Stream URL accepted"

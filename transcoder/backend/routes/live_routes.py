@@ -109,7 +109,8 @@ def validate_input():
         "valid": result["valid"],
         "message": result["message"],
         "probe": probe_info,
-    }), 200 if result["valid"] else 400
+        "tracks": result.get("tracks"),        # text tracks an HLS master lists
+    }), 200                                    # an unreadable input is an answer, not a bad request
 
 
 def _build_channel_config(data: dict, channel_id: str) -> dict:

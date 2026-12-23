@@ -745,10 +745,12 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
                     if write:
                         write(info)
             cc_plan = (resolved or {}).get("captions") if output_type == "HLS" else None
-            master_filter = None
-            if cc_plan and cc_plan.get("signal") and cc_plan.get("name"):
-                import live_captions
-                master_filter = lambda t, n=cc_plan["name"]: live_captions.name_in_master(t, n)  # noqa: E731
+            import live_master
+            rates = {f"live_{r['name']}.m3u8": float(r["fps"]) for r in resolved["rungs"]}
+            cc_name = cc_plan.get("name") if cc_plan and cc_plan.get("signal") else None
+
+            def master_filter(text):
+                return live_master.complete(text, rates, cc_name)
             publisher = LivePublisher(output_dir, sink, master_name=f"{master_filename}.m3u8", tagger=cues,
                                       segment_hook=hook, master_filter=master_filter,
                                       log=lambda m: logging.warning(f"[LIVE:{name}] {m}")).start()
