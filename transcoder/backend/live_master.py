@@ -8,7 +8,8 @@ import live_captions
 _FRAME_RATE = re.compile(r",?FRAME-RATE=[^,]*")
 
 
-def complete(text: str, rungs: Dict[str, float], caption_name: Optional[str] = None) -> str:
+def complete(text: str, rungs: Dict[str, float], caption_name: Optional[str] = None,
+             subtitles: Optional[dict] = None) -> str:
     """`rungs`: variant playlist name (live_<rendition>.m3u8) -> frames per second."""
     lines = text.splitlines()
     out = []
@@ -20,4 +21,7 @@ def complete(text: str, rungs: Dict[str, float], caption_name: Optional[str] = N
                 line = f"{_FRAME_RATE.sub('', line)},FRAME-RATE={float(fps):.3f}"
         out.append(line)
     done = "\n".join(out) + ("\n" if text.endswith("\n") else "")
+    if subtitles:
+        from live_subtitles import in_master
+        done = in_master(done, subtitles)
     return live_captions.name_in_master(done, caption_name) if caption_name else done

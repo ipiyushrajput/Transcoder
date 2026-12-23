@@ -30,7 +30,8 @@ import scte35
 import ts_pts
 from ts_pts import PTS_HZ, PTS_MASK
 
-_ATTR = re.compile(r'([A-Za-z0-9-]+)=("[^"]*"|[^,]*)')
+CUE_TAGS = ("#EXT-X-CUE", "#EXT-OATCLS", "#EXT-X-DATERANGE", "#EXT-X-SCTE35", "#EXT-X-SPLICEPOINT", "#EXT-X-ASSET")
+_ATTR = re.compile(r'([A-Za-z0-9_-]+)=("[^"]*"|[^,]*)')
 
 
 def _attrs(text: str) -> Dict[str, str]:
@@ -55,7 +56,7 @@ def segment_cues(tags: List[str], triggers=scte35.DEFAULT_AD_TRIGGERS) -> List[d
     [{'kind': 'out'|'in', 'duration', 'event_id', 'scte', 'styles', 'cue_out_format',
       'cont_duration', 'elapsed' (for a break joined mid-way), 'asset'}].
     A tag whose SCTE-35 message is not one of `triggers` is ignored."""
-    styles, scte, asset = set(), None, {}
+    styles, scte, asset, raw = set(), None, {}, {}
     out: Optional[dict] = None
     events: List[dict] = []
     cont: Optional[dict] = None
@@ -66,18 +67,21 @@ def segment_cues(tags: List[str], triggers=scte35.DEFAULT_AD_TRIGGERS) -> List[d
         except scte35.Scte35Error:
             return None
 
-    for raw in tags:
-        tag, _, value = raw.partition(":")
+    for line in tags:
+        tag, _, value = line.partition(":")
         if tag == "#EXT-OATCLS-SCTE35":
             styles.add("oatcls")
             scte = value.strip()
         elif tag == "#EXT-X-ASSET":
             styles.add("asset")
-            asset = {k: v for k, v in (p.split("=", 1) for p in value.split(",") if "=" in p)}
+            asset, raw["asset"] = _attrs(value), value.strip()
         elif tag == "#EXT-X-CUE-OUT":
             styles.add("cue")
             a = _attrs(value)
-            dur = _float(a.get("DURATION")) if "DURATION" in a else _float(value) if value else None
+            text = (a.get("DURATION") if "DURATION" in a else value or "").strip()
+            dur = _float(text) if text else None
+            if dur is not None:
+                raw["duration"] = text
             out = {"kind": "out", "duration": dur, "cue_out_format": "duration" if "DURATION" in a else "plain"}
         elif tag == "#EXT-X-CUE-OUT-CONT":
             a = _attrs(value)
@@ -85,7 +89,7 @@ def segment_cues(tags: List[str], triggers=scte35.DEFAULT_AD_TRIGGERS) -> List[d
                 el, _, du = value.partition("/")
                 a = {"ElapsedTime": el, "Duration": du}
             cont = {"elapsed": _float(a.get("ElapsedTime")), "duration": _float(a.get("Duration")),
-                    "scte": a.get("SCTE35")}
+                    "scte": a.get("SCTE35"), "raw": {"duration": a["Duration"]} if a.get("Duration") else {}}
         elif tag == "#EXT-X-CUE-IN":
             styles.add("cue")
             events.append({"kind": "in", "scte": scte, "styles": sorted(styles)})
@@ -127,7 +131,7 @@ def segment_cues(tags: List[str], triggers=scte35.DEFAULT_AD_TRIGGERS) -> List[d
             out = None
             events.insert(0, {"kind": "in", "scte": scte, "styles": sorted(styles)})
         else:
-            out.update(event_id=(s or {}).get("event_id"), scte=scte, styles=sorted(styles), asset=asset)
+            out.update(event_id=(s or {}).get("event_id"), scte=scte, styles=sorted(styles), asset=asset, raw=raw)
             if out["duration"] is None and s is not None:
                 out["duration"] = s.get("duration")
             if cont is not None:
@@ -135,7 +139,7 @@ def segment_cues(tags: List[str], triggers=scte35.DEFAULT_AD_TRIGGERS) -> List[d
             events.insert(0, out)
     elif cont is not None:
         events.insert(0, {"kind": "cont", "elapsed": cont.get("elapsed"), "duration": cont.get("duration"),
-                          "scte": cont.get("scte"), "styles": ["cue"] + (["oatcls"] if "oatcls" in styles else [])})
+                          "raw": cont.get("raw"), "scte": cont.get("scte"), "styles": ["cue"] + (["oatcls"] if "oatcls" in styles else [])})
     for e in events:
         e.setdefault("styles", sorted(styles))
     return events
@@ -180,15 +184,29 @@ def parse_media_segments(text: str):
     return out, target
 
 
+def playlist_numbers(text: str):
+    """(EXT-X-DISCONTINUITY-SEQUENCE, EXT-X-MEDIA-SEQUENCE) of a media playlist."""
+    d = re.search(r"^#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)", text or "", re.M)
+    m = re.search(r"^#EXT-X-MEDIA-SEQUENCE:(\d+)", text or "", re.M)
+    return int(d.group(1)) if d else 0, int(m.group(1)) if m else 0
+
+
 # ------------------------------------------------------------- manifest watcher ---
 class ManifestCueWatcher:
-    """Follows a live HLS media playlist and hands its ad markers to the cue engine."""
+    """Follows a live HLS media playlist and hands its ad markers to the cue engine.
+
+    With `timeline` the output has its own clock: every segment is reported to the timeline,
+    and cues wait until it knows where the output starts. `engine` None: timeline only."""
 
     def __init__(self, url: str, engine, triggers=scte35.DEFAULT_AD_TRIGGERS,
                  fetch_text: Optional[Callable[[str], str]] = None,
                  fetch_head: Optional[Callable[[str], bytes]] = None,
-                 guard: Optional[Callable[[str], None]] = None, log=logging.info):
+                 guard: Optional[Callable[[str], None]] = None, log=logging.info, timeline=None):
         self.url = url
+        self.timeline = timeline
+        self._waiting: List[tuple] = []             # (seq, input pts, event): no output clock yet
+        self._lock = threading.RLock()
+        self.polled = threading.Event()
         self.engine = engine
         self.triggers = tuple(triggers)
         self.fetch_text = fetch_text or _http_text
@@ -211,6 +229,31 @@ class ManifestCueWatcher:
     def stop(self):
         self._stop.set()
 
+    def restart(self):
+        """FFmpeg starts again from the beginning of the playlist."""
+        with self._lock:
+            self._seen, self._anchor, self._offsets, self._open, self._waiting = -1, None, {}, False, []
+            self.polled.clear()
+
+    def anchored(self, out_pts: int) -> None:
+        """The timeline now knows the output's clock (it starts at `out_pts`): hand over what
+        was waiting. Of the breaks before it, only one still running matters."""
+        with self._lock:
+            waiting, self._waiting = self._waiting, []
+            placed = [(self.timeline.to_output(seq, p) if p is not None else self.timeline.segment_out(seq), ev)
+                      for seq, p, ev in waiting]
+            before = [i for i, (at, _e) in enumerate(placed) if at is not None and ts_pts.pts_diff(at, out_pts) < -9000]
+            keep = 0
+            if before:
+                keep = before[-1] + 1
+                if placed[before[-1]][1]["kind"] != "in":
+                    keep = before[-1]
+                    if placed[keep][1]["kind"] == "cont":
+                        keep = next((i for i in reversed(before) if placed[i][1]["kind"] == "out"), keep)
+            for at, ev in placed[keep:]:
+                if at is not None:
+                    self._feed(ev, at)
+
     def _run(self):
         delay = 2.0
         while not self._stop.is_set():
@@ -225,6 +268,8 @@ class ManifestCueWatcher:
             self._stop.wait(delay)
 
     def poll_once(self) -> float:
+        if self.timeline is not None:
+            return self._follow()
         text = self.fetch_text(self.url)
         segments, target = parse_media_segments(text)
         if not segments:
@@ -240,8 +285,7 @@ class ManifestCueWatcher:
             if seq <= self._seen:
                 continue
             self._seen = seq
-            cue_tags = [x for x in tags if x.startswith(("#EXT-X-CUE", "#EXT-OATCLS", "#EXT-X-DATERANGE",
-                                                         "#EXT-X-SCTE35", "#EXT-X-SPLICEPOINT", "#EXT-X-ASSET"))]
+            cue_tags = [x for x in tags if x.startswith(CUE_TAGS)]
             if self._anchor is None:
                 pts = self._segment_pts(uri)
                 if pts is not None:
@@ -264,6 +308,36 @@ class ManifestCueWatcher:
             for k in sorted(self._offsets)[:-500]:
                 self._offsets.pop(k, None)
         return max(1.0, min(10.0, target / 2))
+
+    def _follow(self) -> float:
+        text = self.fetch_text(self.url)
+        segments, target = parse_media_segments(text)
+        disc, _ = playlist_numbers(text)
+        with self._lock:
+            first = self._seen < 0
+            for i, (seq, uri, dur, tags) in enumerate(segments):
+                joined = "#EXT-X-DISCONTINUITY" in tags
+                disc += joined
+                if seq <= self._seen:
+                    continue
+                gap = self._seen >= 0 and seq != self._seen + 1
+                self._seen = seq
+                events = segment_cues([x for x in tags if x.startswith(CUE_TAGS)], self.triggers) if self.engine else []
+                # Read where the clock is: at joins and cues, and around where FFmpeg starts.
+                read = joined or gap or events or (first and (i == 0 or i >= len(segments) - 5))
+                pts = self._segment_pts(uri) if read else None
+                self.timeline.add_segment(seq, urljoin(self.url, uri), dur, joined or gap, disc, pts)
+                for ev in events:
+                    at = None
+                    if self.timeline.anchored:
+                        at = self.timeline.to_output(seq, pts) if pts is not None else self.timeline.segment_out(seq)
+                    if at is None:
+                        self._waiting.append((seq, pts, ev))
+                    else:
+                        self._feed(ev, at)
+            if segments:
+                self.polled.set()
+        return max(1.0, min(4.0, target / 2))
 
     @staticmethod
     def _dur_of(segments, seq):
@@ -293,7 +367,8 @@ class ManifestCueWatcher:
             # Joined during a break: open it where it started.
             start = (pts - round(ev["elapsed"] * PTS_HZ)) & PTS_MASK
             b = self.engine.add_input_cue("out", start, duration=ev.get("duration"), scte_b64=ev.get("scte"),
-                                          source_styles=ev.get("styles"), cont_duration=ev.get("duration"))
+                                          source_styles=ev.get("styles"), cont_duration=ev.get("duration"),
+                                          raw_tags=ev.get("raw"))
             if b is not None:
                 self._open = True
                 self.cues += 1
@@ -301,7 +376,8 @@ class ManifestCueWatcher:
         b = self.engine.add_input_cue(kind, pts, duration=ev.get("duration"), event_id=ev.get("event_id"),
                                       scte_b64=ev.get("scte"), source_styles=ev.get("styles"),
                                       cue_out_format=ev.get("cue_out_format"),
-                                      cont_duration=ev.get("cont_duration"), asset=ev.get("asset"))
+                                      cont_duration=ev.get("cont_duration"), asset=ev.get("asset"),
+                                      raw_tags=ev.get("raw"))
         self._open = kind == "out" and (ev.get("duration") is None or ev.get("duration") > 0)
         if b is not None:
             self.cues += 1

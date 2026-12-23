@@ -42,7 +42,16 @@ and segments that left the window unsent are swept. This is what lets markers be
     `EXT-X-SPLICEPOINT-SCTE35` and `EXT-X-ASSET` tags are read. The first 64 KB of each cue segment is fetched
     to read its PTS.
   - TS inputs (SRT, UDP, RTP, `.ts`): in-band SCTE-35 is read from the channel's own FFmpeg (`scte_35` stream to a FIFO).
-  - The output keeps the input clock (`-copyts`, no mux delay), so each marker lands on the output segment with the same PTS.
+  - **HLS input:** tags are written as the origin sent them (the `EXT-X-ASSET` text, `62.139999` stays `62.139999`).
+    `ElapsedTime` is counted on our own segments, with 6 decimals.
+  - **Segments end exactly at the break**, as in the origin: 1.835 s, then `CUE-OUT`, then 4.137 s, then the regular
+    length. This needs H.264/HEVC in MPEG-TS, renditions at the source's frame rate and a source keyframe at the break.
+    Otherwise the marker goes to the nearest segment, and the channel log says so.
+  - **Stitched channels** (shows joined with `EXT-X-DISCONTINUITY`, each with its own clock) are followed across every
+    join (`live_timeline.py`): the offsets FFmpeg applies are read from its log, so nothing drifts.
+  - **TS feeds** (SRT, UDP, TS over HTTP) keep the input's clock (`-copyts`) for their in-band SCTE-35. They are expected
+    to have one continuous clock.
+  - Scheduled and manual breaks start on the next regular segment.
 - `block` (default): input markers are removed. The picture is unchanged.
 - Output style: **same as the input** (its tag family and SCTE-35 message; ElapsedTime recomputed for our segments)
   or **the selected styles**.
@@ -80,6 +89,31 @@ after it (splice time = segment PTS). Other destinations get the same once ad ma
 - libx264/libx265 keep them (`a53cc`). `ccrepack` re-times them per rendition when captions are present.
 - The master gets `EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS` with channel (CC1-CC4, SERVICE1-63), language and the name
   shown in players. AV1 renditions cannot carry them.
+
+### Subtitle track (WebVTT)
+
+**Viewers get** in the form: Closed captions (default), Subtitle track, Both or None.
+
+- One WebVTT rendition (`live_sub.m3u8`), listed in the master as `TYPE=SUBTITLES`. Its `.vtt` segments match the
+  video segments one to one: length, numbering, discontinuities, dates and ad tags.
+- **Input's subtitle track:** for an HLS master that lists one. Picked by language, else the default track. Validate
+  shows the tracks it found. The start is refused when there is none.
+- **Converted from closed captions:** CEA-608 (CC1 to CC4). FFmpeg writes a 160x90 copy of the input picture, and its
+  captions are read as text once per segment (about 0.1 s of CPU). CEA-708-only services are not converted.
+  Roll-up captions: a line appears once the next one starts, so its first seconds can be missing.
+- Subtitles never hold up the video. Text that is not there in time is left out of that segment, and the log says so.
+- Setting: `subtitles: {mode: off | input | captions, language, name, channel, default}`.
+- A looped HLS file with a subtitle track or passthrough restarts FFmpeg at each pass (a discontinuity) instead of
+  looping inside it.
+
+### Master playlist
+
+Every variant has `FRAME-RATE` with 3 decimals (`29.970`), as in VOD. FFmpeg does not write it for live, the publisher does.
+
+### Validate
+
+Validate reads the input with a GET that stops after the first bytes. Some origins answer HEAD with 404 for playlists
+that play fine. For a master, its top variant is checked too.
 
 ## 6. Advanced configuration (VOD and Live)
 
@@ -120,8 +154,17 @@ after it (splice time = segment PTS). Other destinations get the same once ad ma
 | LN11 | Bad ad marker / advanced / caption settings refused with clear messages                   | PASS |
 | LN12 | Edit and restart keeps ad markers, captions and advanced settings                         | PASS |
 | LN13 | VOD with advanced settings completes and uses them                                        | PASS |
+| ST1  | Stitched live origin: tags as sent, cut at the break, all subtitle lines on their picture, overlays, FRAME-RATE | PASS |
+| ST2  | Service restart resumes the subtitle track; Edit removes it                              | PASS |
+| ST3  | Closed captions converted to a subtitle track, looped input, inserted breaks             | PASS |
+| ST4  | MediaPackage ingest with a subtitle track (stub)                                         | PASS |
+| Real | A public stitched channel for 6.5 minutes: input and output pictures compared at 5 points, 0 frames apart | PASS |
+| hls.js | Output with cuts at breaks and subtitles: no errors, one continuous buffer, all lines   | PASS |
 
 ### Bugs found and fixed during this work
+
+- Passthrough on a stitched channel kept the input's clock, so a jump at a join became hours of repeated frames.
+  The output has its own clock now.
 
 - The caption check read ffprobe output in a shape that hid the side-data names, so auto mode would never have found
   captions. Fixed and covered by a real FFmpeg test.

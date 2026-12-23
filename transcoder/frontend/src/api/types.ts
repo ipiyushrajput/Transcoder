@@ -164,10 +164,7 @@ export interface ValidationResult {
   message: string
   probe?: ProbeInfo | null
   /** Text tracks an HLS master lists. */
-  tracks?: {
-    subtitles: { language: string | null; name: string | null; default: boolean }[]
-    captions: { language: string | null; name: string | null; channel: string | null }[]
-  } | null
+  tracks?: import('../lib/subtitles').InputTracks | null
 }
 
 export interface StartResult {
@@ -257,7 +254,7 @@ export interface LiveOutputForm {
 export type VodFormPayload = { name: string; variants: Variant[] } & VodInputForm & VodOutputForm &
   EsamForm & EncodeOptions & VodExtras
 export type LiveFormPayload = { name: string; variants: Variant[]; ad_markers?: import('../lib/adMarkers').AdMarkers;
-  captions?: import('../lib/captions').CaptionsForm; overlays?: import('../lib/overlays').Overlay[]; overlays_on_air?: boolean } &
+  captions?: import('../lib/captions').CaptionsForm; subtitles?: import('../lib/subtitles').SubtitlesForm; overlays?: import('../lib/overlays').Overlay[]; overlays_on_air?: boolean } &
   LiveInputForm & LiveOutputForm & EncodeOptions
 
 export interface VodPrefill {
@@ -281,6 +278,7 @@ export interface LivePrefill {
   options: EncodeOptions
   adMarkers: import('../lib/adMarkers').AdMarkers
   captions: import('../lib/captions').CaptionsForm
+  subtitles: import('../lib/subtitles').SubtitlesForm
 }
 
 /** What Validate found in the input, for "Follow source (…)" hints in the form. */

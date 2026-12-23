@@ -73,7 +73,7 @@ def test_segment_cues_reads_the_first_sample():
     assert target == 6.0 and segs[0][0] == 464917
     first = lic.segment_cues(segs[0][3])
     assert first == [{"kind": "out", "duration": 50.0, "cue_out_format": "duration", "event_id": 0x116F,
-                      "scte": OUT_180, "styles": ["cue", "oatcls"], "asset": {}}]
+                      "scte": OUT_180, "styles": ["cue", "oatcls"], "asset": {}, "raw": {"duration": "50.000"}}]
     assert lic.segment_cues(segs[1][3])[0]["kind"] == "cont"
     last = lic.segment_cues(segs[-1][3])
     assert last == [{"kind": "in", "scte": IN_IMMEDIATE, "styles": ["cue", "oatcls"]}]

@@ -299,6 +299,7 @@ def resolve_live_input(url: str,
         "variants": [],
         "finite": None,
         "audio_url": None,
+        "renditions": [],
         "audio_rendition": None,
         "warnings": [],
         "error": None,
@@ -363,7 +364,8 @@ def resolve_live_input(url: str,
 
     # Alternate audio: a variant that names an AUDIO group whose member has a URI carries no
     # sound of its own. Reading only the video playlist would give a silent channel.
-    audio = select_audio_rendition(parse_media_renditions(text, final_url), best.get("audio_group"))
+    result["renditions"] = parse_media_renditions(text, final_url)
+    audio = select_audio_rendition(result["renditions"], best.get("audio_group"))
     if audio is not None and guard is not None:
         try:
             guard(audio["url"])

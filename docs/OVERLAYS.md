@@ -39,7 +39,7 @@ the channel started with an overlay or with **Allow overlays while running** tic
   window are unchanged; captions, 10-bit and the frame count are kept.
 - Live channels with overlays start with idle slots. `live_overlays.py` puts the art in a slot ahead of time and sends
   timed expressions to the running FFmpeg over stdin. One command reaches every rendition, so all change on the same frame.
-- Clock times become stream times through FFmpeg's progress reports, also when the input's clock is kept (ad-marker
+- Clock times become stream times through FFmpeg's progress reports, also when a TS feed's clock is kept (ad-marker
   passthrough). After a loop relaunch, an Edit or a service restart, everything is sent again.
 - FFmpeg 6.1's `enable` option is not used: it is evaluated on a frame read ahead, which showed as single wrong frames.
 

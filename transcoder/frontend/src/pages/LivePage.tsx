@@ -14,6 +14,10 @@ import { AdvancedSettings } from '../components/AdvancedSettings'
 import { OverlaysCard } from '../components/OverlaysCard'
 import { overlayProblem, overlaysFrom, type Overlay } from '../lib/overlays'
 import { advancedFrom, type AdvancedValues } from '../lib/advanced'
+import {
+  chooseViewersGet, SUBTITLE_DEFAULTS, SUBTITLE_SOURCES, subtitlesProblem, VIEWERS_GET, viewersGet,
+  type InputTracks, type SubtitlesForm, type ViewersGet,
+} from '../lib/subtitles'
 import { CAPTION_CHANNELS, CAPTION_DEFAULTS, CAPTION_MODES, captionsProblem, type CaptionsForm } from '../lib/captions'
 import { CollapsibleCard } from '../components/CollapsibleCard'
 import { InputUrlField } from '../components/InputUrlField'
@@ -39,7 +43,7 @@ import {
 
 const DEST_LABEL: Record<string, string> = { LOCAL: 'Server directory', S3: 'Amazon S3', MEDIAPACKAGE: 'MediaPackage' }
 
-type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers' | 'captions' | 'overlays', string>>
+type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers' | 'captions' | 'subtitles' | 'overlays', string>>
 
 export function LivePage() {
   const [input, setInput] = useState<LiveInputForm>(LIVE_DEFAULT_INPUT)
@@ -48,6 +52,8 @@ export function LivePage() {
   const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
   const [adMarkers, setAdMarkers] = useState<AdMarkers>(AD_DEFAULTS)
   const [captions, setCaptions] = useState<CaptionsForm>(CAPTION_DEFAULTS)
+  const [subtitles, setSubtitles] = useState<SubtitlesForm>(SUBTITLE_DEFAULTS)
+  const [tracks, setTracks] = useState<InputTracks | null>(null)
   const [advanced, setAdvanced] = useState<AdvancedValues>({})
   const [overlays, setOverlays] = useState<Overlay[]>([])
   const [overlaysOnAir, setOverlaysOnAir] = useState(false)
@@ -62,7 +68,7 @@ export function LivePage() {
   const [loading, setLoading] = useState(false)
   const [saved, setSaved] = useState(false)
 
-  const current = JSON.stringify([input, output, variants, options, adMarkers, captions, advanced, overlays, overlaysOnAir])
+  const current = JSON.stringify([input, output, variants, options, adMarkers, captions, subtitles, advanced, overlays, overlaysOnAir])
   const baseline = useRef(current)
   const dirty = !saved && current !== baseline.current
   useEffect(() => guardUnsaved(dirty), [dirty])
@@ -83,6 +89,7 @@ export function LivePage() {
         setOptions(p.options)
         setAdMarkers(p.adMarkers)
         setCaptions(p.captions)
+        setSubtitles(p.subtitles)
         const adv = advancedFrom((job.options as Record<string, unknown> | null)?.advanced)
         setAdvanced(adv)
         // What has already aired is not offered again.
@@ -91,7 +98,7 @@ export function LivePage() {
         const onAir = !!(job.options as Record<string, unknown> | null)?.overlays_on_air
         setOverlays(ovs)
         setOverlaysOnAir(onAir)
-        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers, p.captions, adv, ovs, onAir])
+        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers, p.captions, p.subtitles, adv, ovs, onAir])
         if (p.mode === 'edit' && p.jobId) {
           setEdit({ jobId: p.jobId, wasRunning: p.wasRunning, passwordSet: p.passwordSet })
         } else {
@@ -110,15 +117,17 @@ export function LivePage() {
     setOptions(DEFAULT_ENCODE_OPTIONS)
     setAdMarkers(AD_DEFAULTS)
     setCaptions(CAPTION_DEFAULTS)
+    setSubtitles(SUBTITLE_DEFAULTS)
     setAdvanced({})
     setOverlays([])
     setOverlaysOnAir(false)
     setSource(null)
+    setTracks(null)
     setErrors({})
     setSubmitError('')
     setEdit(null)
     setCloneNote('')
-    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS, {}, [], false])
+    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS, SUBTITLE_DEFAULTS, {}, [], false])
     window.history.replaceState(null, '', window.location.pathname)
   }
 
@@ -135,6 +144,8 @@ export function LivePage() {
     if (output.output_type === 'HLS' && adProblems.length) e.ad_markers = adProblems[0]
     const cc = captionsProblem(captions)
     if (cc) e.captions = cc
+    const st = output.output_type === 'HLS' ? subtitlesProblem(subtitles, input.input_url, input.input_type, tracks) : ''
+    if (st) e.subtitles = st
     if (output.output_type === 'HLS') {
       const late = overlays.map((o) => overlayProblem(o, overlays, 'live', null)).find(Boolean)
       if (overlayDraft) e.overlays = 'Apply or cancel the overlay you are editing'
@@ -153,7 +164,7 @@ export function LivePage() {
       ...input,
       ...output,
       ...options,
-      ...(output.output_type === 'HLS' ? { ad_markers: adMarkers, captions, overlays, overlays_on_air: overlaysOnAir || overlays.length > 0 } : {}),
+      ...(output.output_type === 'HLS' ? { ad_markers: adMarkers, captions, subtitles, overlays, overlays_on_air: overlaysOnAir || overlays.length > 0 } : {}),
       ...(Object.keys(advanced).length ? { advanced } : {}),
       variants,
     }
@@ -243,6 +254,7 @@ export function LivePage() {
             error={errors.input_url}
             validate={api.validateLiveInput}
             onProbe={(p) => setSource(sourceInfoFromProbe(p))}
+            onTracks={(t) => setTracks(t ?? null)}
             onChange={(v) => setInput({ ...input, input_url: v })}
           />
           <div className="space-y-2 border-t border-surface-line pt-4">
@@ -352,21 +364,45 @@ export function LivePage() {
             source={source} segmentLength={output.segment_length} />
           <EncodingOptions value={options} onChange={setOptions} source={source} />
           {isHls && (
-            <SubSection title="Captions (CEA-608/708 in the video)">
+            <SubSection title="Captions & subtitles">
+              <div className="space-y-4">
               <FieldGrid cols={4}>
-                <SelectInput label="Embedded captions" value={captions.mode} options={CAPTION_MODES}
-                  onChange={(v) => setCaptions({ ...captions, mode: v as CaptionsForm['mode'] })} />
-                {captions.mode !== 'off' && (
-                  <>
-                    <SelectInput label="Channel" value={captions.channel} options={CAPTION_CHANNELS}
-                      onChange={(v) => setCaptions({ ...captions, channel: v })} />
-                    <TextInput label="Language" mono value={captions.language} error={errors.captions}
-                      onChange={(v) => setCaptions({ ...captions, language: v.trim() })} />
-                    <TextInput label="Name in players" value={captions.name} placeholder="e.g. English CC"
-                      onChange={(v) => setCaptions({ ...captions, name: v })} />
-                  </>
-                )}
+                <SelectInput label="Viewers get" value={viewersGet(captions, subtitles)} options={VIEWERS_GET}
+                  onChange={(v) => {
+                    const [cc, sub] = chooseViewersGet(v as ViewersGet, captions, subtitles, tracks)
+                    setCaptions(cc)
+                    setSubtitles(sub)
+                  }} />
               </FieldGrid>
+              {captions.mode !== 'off' && (
+                <FieldGrid cols={4}>
+                  <SelectInput label="Closed captions" value={captions.mode} options={CAPTION_MODES.filter((m) => m.value !== 'off')}
+                    onChange={(v) => setCaptions({ ...captions, mode: v as CaptionsForm['mode'] })} />
+                  <SelectInput label="Channel" value={captions.channel} options={CAPTION_CHANNELS}
+                    onChange={(v) => setCaptions({ ...captions, channel: v })} />
+                  <TextInput label="Language" mono value={captions.language} error={errors.captions}
+                    onChange={(v) => setCaptions({ ...captions, language: v.trim() })} />
+                  <TextInput label="Name in players" value={captions.name} placeholder="e.g. English CC"
+                    onChange={(v) => setCaptions({ ...captions, name: v })} />
+                </FieldGrid>
+              )}
+              {subtitles.mode !== 'off' && (
+                <FieldGrid cols={4}>
+                  <SelectInput label="Subtitle text from" value={subtitles.mode} options={SUBTITLE_SOURCES} error={errors.subtitles}
+                    hint={subtitles.mode === 'input' && tracks?.subtitles.length
+                      ? `Found: ${tracks.subtitles.map((t) => `${t.name ?? 'Track'} (${t.language ?? '?'})`).join(', ')}` : undefined}
+                    onChange={(v) => setSubtitles({ ...subtitles, mode: v as SubtitlesForm['mode'] })} />
+                  {subtitles.mode === 'captions' && (
+                    <SelectInput label="Caption channel" value={subtitles.channel} options={CAPTION_CHANNELS.slice(0, 4)}
+                      onChange={(v) => setSubtitles({ ...subtitles, channel: v })} />
+                  )}
+                  <TextInput label="Subtitle language" mono value={subtitles.language}
+                    onChange={(v) => setSubtitles({ ...subtitles, language: v.trim() })} />
+                  <TextInput label="Subtitle name" value={subtitles.name} placeholder="e.g. English"
+                    onChange={(v) => setSubtitles({ ...subtitles, name: v })} />
+                </FieldGrid>
+              )}
+              </div>
             </SubSection>
           )}
         </CollapsibleCard>

@@ -33,8 +33,9 @@ def asset_line(pairs: Dict[str, str]) -> Optional[str]:
 
 def out_lines(styles, *, event_id: int, duration: Optional[float], scte_b64: str, scte_hex: str,
               splice_b64: Optional[str] = None, pdt: Optional[str] = None, asset: Optional[dict] = None,
-              cue_out_format: str = "duration") -> List[str]:
-    s = set(styles)
+              cue_out_format: str = "duration", raw: Optional[dict] = None) -> List[str]:
+    """`raw`: the input's own text for {"asset", "duration"}, written back as it came."""
+    s, raw = set(styles), raw or {}
     lines: List[str] = []
     if "daterange" in s:
         attrs = [f'ID="splice-{event_id}"', f'START-DATE="{pdt or ""}"']
@@ -45,16 +46,16 @@ def out_lines(styles, *, event_id: int, duration: Optional[float], scte_b64: str
     if "oatcls" in s:
         lines.append(f"#EXT-OATCLS-SCTE35:{scte_b64}")
     if "asset" in s:
-        a = asset_line(asset or {})
+        a = f"#EXT-X-ASSET:{raw['asset']}" if raw.get("asset") else asset_line(asset or {})
         if a:
             lines.append(a)
     if "cue" in s:
         if duration is None:
             lines.append("#EXT-X-CUE-OUT")
         elif cue_out_format == "plain":
-            lines.append(f"#EXT-X-CUE-OUT:{_num(duration)}")
+            lines.append(f"#EXT-X-CUE-OUT:{raw.get('duration') or _num(duration)}")
         else:
-            lines.append(f"#EXT-X-CUE-OUT:DURATION={_num(duration)}")
+            lines.append(f"#EXT-X-CUE-OUT:DURATION={raw.get('duration') or _num(duration)}")
     if "scte35" in s:
         lines.append(f'#EXT-X-SCTE35:CUE="{scte_b64}",ID="{event_id}",CUE-OUT=YES'
                      + (f",DURATION={_num(duration)}" if duration else ""))
@@ -64,13 +65,13 @@ def out_lines(styles, *, event_id: int, duration: Optional[float], scte_b64: str
 
 
 def cont_lines(styles, *, event_id: int, elapsed: float, duration: Optional[float], scte_b64: str,
-               cont_format: str = "full") -> List[str]:
-    s = set(styles)
+               cont_format: str = "full", raw: Optional[dict] = None) -> List[str]:
+    s, raw = set(styles), raw or {}
     lines: List[str] = []
     if "cue" in s and cont_format != "none":
-        parts = [f"ElapsedTime={_num(elapsed)}"]
+        parts = [f"ElapsedTime={elapsed:.6f}" if raw else f"ElapsedTime={_num(elapsed)}"]
         if duration is not None:
-            parts.append(f"Duration={_num(duration)}")
+            parts.append(f"Duration={raw.get('duration') or _num(duration)}")
         if cont_format == "full":
             parts.append(f"SCTE35={scte_b64}")
         lines.append("#EXT-X-CUE-OUT-CONT:" + ",".join(parts))

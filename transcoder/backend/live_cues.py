@@ -1,9 +1,9 @@
 """Ad breaks of one live channel, and the marker lines each output segment carries.
 
-All times are on the output's 90 kHz PTS timeline. With input ad markers passed through, the
-channel runs with -copyts, so that is also the input's timeline and an input cue at PTS X
-lands on the output segment boundary nearest X, in every rendition alike (renditions are cut
-at the same PTS).
+All times are on the output's 90 kHz PTS timeline. Input cues are
+put on it by live_timeline (HLS) or are on it already (TS feeds, -copyts), and land on the
+segment boundary nearest to them: with exact cuts (live_pieces) that is the break itself. It
+is the same boundary in every rendition.
 
 Breaks come from:
   * the input (passthrough): add_input_cue(), fed by live_input_cues;
@@ -148,7 +148,7 @@ def needs_program_date_time(cfg) -> bool:
 # --------------------------------------------------------------------------- breaks ---
 class Break:
     __slots__ = ("id", "event_id", "source", "out_pts", "duration", "in_pts", "styles", "cue_out_format",
-                 "cont_format", "cont_duration", "scte_out", "scte_in", "command", "type_id", "asset",
+                 "cont_format", "cont_duration", "scte_out", "scte_in", "command", "type_id", "asset", "raw", "in_styles", "run",
                  "upid_type", "upid", "unique_program_id", "avail_num", "avails_expected", "placed",
                  "out_pdt", "ended", "_splice_out", "_splice_in")
 
@@ -232,6 +232,8 @@ class CueEngine:
         self._active: Dict[str, Break] = {}       # variant -> break it is inside
         self.placed_log: List[dict] = []          # recent placements (for the UI and tests)
         self._dur_cache: Dict[str, int] = {}
+        self._run = 1                             # FFmpeg run whose input is being read
+        self._runs: Dict[str, int] = {}           # variant -> run its segments come from
 
     # -- breaks in --
     def _new_break(self, **kw) -> Break:
@@ -263,7 +265,8 @@ class CueEngine:
     def add_input_cue(self, kind: str, pts: int, duration: Optional[float] = None,
                       event_id: Optional[int] = None, scte_b64: Optional[str] = None,
                       source_styles: Optional[List[str]] = None, cue_out_format: Optional[str] = None,
-                      cont_duration: Optional[float] = None, asset: Optional[dict] = None) -> Optional[Break]:
+                      cont_duration: Optional[float] = None, asset: Optional[dict] = None,
+                      raw_tags: Optional[dict] = None) -> Optional[Break]:
         """A cue read from the input. 'out' opens a break (unless one with the same event id is
         already known), 'in' ends the open input break at `pts`."""
         if self.cfg["input"] != "passthrough":
@@ -279,22 +282,40 @@ class CueEngine:
         with self._lock:
             if kind == "out":
                 for b in self.breaks:
-                    if b.source == "input" and ((event_id is not None and b.event_id == event_id)
+                    # The same event id counts while that break runs: some origins use one id for all.
+                    if b.source == "input" and b.run == self._run and ((event_id is not None and b.event_id == event_id and
+                                                 (b.in_point is None or pts_diff(b.in_point, pts) > 0))
                                                 or abs(pts_diff(b.out_pts, pts)) < PTS_HZ // 2):
                         return None                       # the same cue seen again
-                return self._new_break(source="input", out_pts=pts & PTS_MASK, duration=duration,
+                return self._new_break(source="input", run=self._run, out_pts=pts & PTS_MASK, duration=duration,
                                        event_id=event_id, scte_out=raw if keep_source else None,
                                        cont_duration=cont_duration,
                                        styles=source_styles if keep_source else None,
                                        cue_out_format=cue_out_format if keep_source else None,
+                                       raw=raw_tags if keep_source else None,
                                        asset=asset if keep_source and asset else None)
             for b in reversed(self.breaks):
-                if b.source == "input" and b.in_pts is None and pts_diff(pts, b.out_pts) >= 0:
+                if b.source == "input" and b.run == self._run and b.in_pts is None and pts_diff(pts, b.out_pts) >= 0:
                     b.in_pts = pts & PTS_MASK
+                    if keep_source and source_styles and raw is None:
+                        b.in_styles = [x for x in b.styles if x not in ("oatcls", "scte35", "splicepoint")]
                     if keep_source and raw is not None:
                         b.scte_in = raw
                     return b
         return None
+
+    def input_restarted(self) -> None:
+        """A new FFmpeg run starts the output clock again: breaks read from the input for the
+        old run mean nothing on it."""
+        with self._lock:
+            self._run += 1
+            self.breaks = [b for b in self.breaks if b.source != "input" or b.placed]
+
+    def cut_points(self) -> List[int]:
+        """Output times where breaks read from the input start or end."""
+        with self._lock:
+            points = [p for b in self.breaks if b.source == "input" and b.run == self._run for p in (b.out_pts, b.in_point)]
+        return [p for p in points if p is not None]
 
     def manual_out(self, duration: Optional[float]) -> Break:
         with self._lock:
@@ -344,6 +365,9 @@ class CueEngine:
     def tags(self, variant: str, info: dict) -> List[str]:
         dur_ticks = round(float(info.get("duration") or 0) * PTS_HZ)
         with self._lock:
+            if info.get("joined"):              # FFmpeg's first segment of a run
+                self._runs[variant] = self._runs.get(variant, 0) + 1
+            run = self._runs.get(variant, 1)
             s = info.get("pts")
             if s is None:                      # not MPEG-TS: build a timeline from durations
                 prev = self._last_start.get(variant)
@@ -373,13 +397,18 @@ class CueEngine:
                     lines += self._in(b, variant, s, pdt, info)
                     b = None
                 else:
-                    elapsed = pts_diff(s, b.placed[variant]) / PTS_HZ
+                    began = b.placed[variant]
+                    if b.source == "input" and pts_diff(began, b.out_pts) > PTS_HZ:
+                        began = b.out_pts           # the channel started inside this break
+                    elapsed = pts_diff(s, began) / PTS_HZ
                     lines += tags_mod.cont_lines(
                         b.styles, event_id=b.event_id, elapsed=elapsed,
                         duration=b.cont_duration if b.cont_duration is not None else b.duration,
-                        scte_b64=scte35.b64(b.out_message(b.placed[variant])), cont_format=b.cont_format)
+                        scte_b64=scte35.b64(b.out_message(b.placed[variant])), cont_format=b.cont_format, raw=b.raw)
             if b is None:
                 for nb in self.breaks:
+                    if nb.run is not None and nb.run != run:
+                        continue                    # on the clock of another run
                     if variant in nb.placed or pts_diff(nb.out_pts, s + half) > 0:
                         continue
                     ip = nb.in_point
@@ -405,19 +434,20 @@ class CueEngine:
         self._note("out", b, variant, s)
         return tags_mod.out_lines(b.styles, event_id=b.event_id, duration=b.duration,
                                   scte_b64=scte35.b64(msg), scte_hex=scte35.hexstr(msg), splice_b64=splice,
-                                  pdt=pdt, asset=b.asset, cue_out_format=b.cue_out_format)
+                                  pdt=pdt, asset=b.asset, cue_out_format=b.cue_out_format, raw=b.raw)
 
     def _in(self, b: Break, variant: str, s: int, pdt: str, info: dict) -> List[str]:
         self._active.pop(variant, None)
         b.ended.add(variant)
         in_msg = b.in_message(s)
         info.setdefault("scte35", []).append(in_msg)
-        needs_msg = bool({"oatcls", "scte35", "daterange"} & set(b.styles))
+        styles = b.in_styles or b.styles
+        needs_msg = bool({"oatcls", "scte35", "daterange"} & set(styles))
         msg = in_msg if needs_msg else None
-        splice = scte35.b64(b.splicepoint_message(s, False)) if "splicepoint" in b.styles else None
+        splice = scte35.b64(b.splicepoint_message(s, False)) if "splicepoint" in styles else None
         start = b.placed.get(variant)
         self._note("in", b, variant, s)
-        return tags_mod.in_lines(b.styles, event_id=b.event_id, scte_b64=scte35.b64(msg) if msg else None,
+        return tags_mod.in_lines(styles, event_id=b.event_id, scte_b64=scte35.b64(msg) if msg else None,
                                  scte_hex=scte35.hexstr(msg) if msg else None, splice_b64=splice,
                                  out_pdt=b.out_pdt.get(variant), pdt=pdt,
                                  actual_duration=None if start is None else pts_diff(s, start) / PTS_HZ)

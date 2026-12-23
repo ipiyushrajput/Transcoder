@@ -218,7 +218,8 @@ class LivePublisher:
                  segment_hook: Optional[Callable[[dict], None]] = None,
                  poll: float = 0.5, retries: int = 3, log: Callable[[str], None] = logging.info,
                  window_grace: int = 2, master_name: Optional[str] = None,
-                 orphan_age: float = 60.0, master_filter: Optional[Callable[[str], str]] = None):
+                 orphan_age: float = 60.0, master_filter: Optional[Callable[[str], str]] = None,
+                 joiner=None, prepare: Optional[Callable[[dict], None]] = None):
         self.dir = staging_dir
         self.sink = sink
         self.tagger = tagger
@@ -229,6 +230,9 @@ class LivePublisher:
         self.window_grace = window_grace
         self.master_name = master_name
         self.master_filter = master_filter
+        self.joiner = joiner                # live_pieces.PieceJoiner: fills staging_dir
+        self.prepare = prepare              # told of each new segment before it is tagged
+        self.subtitles, self.sub_variant, self._sub_args = None, None, None
         self.orphan_age = orphan_age
         self.dropped = 0
         self._last_sweep = 0.0
@@ -268,9 +272,25 @@ class LivePublisher:
                 logging.exception(f"Live publisher pass failed: {e}")
             self._stop.wait(self.poll)
 
+    def follow_subtitles(self, track, variant: str) -> None:
+        """Publish a subtitle rendition whose segments match those of `variant`."""
+        self.subtitles, self.sub_variant = track, variant
+
+    def _subtitles(self) -> None:
+        if self._sub_args is None:
+            return
+        try:
+            if self.subtitles.follow(*self._sub_args, final=self._stop.is_set()):
+                self._sub_args = None
+        except Exception as e:                   # subtitles never stop the video
+            logging.exception(f"Subtitle rendition failed: {e}")
+            self._sub_args = None
+
     # -- one pass --
     def scan_once(self):
         with self._lock:
+            if self.joiner is not None:
+                self.joiner.scan()
             masters, variants = [], []
             try:
                 names = sorted(os.listdir(self.dir))
@@ -289,6 +309,8 @@ class LivePublisher:
                 if self._changed(path) and not self._publish_variant(name, text):
                     self._seen.pop(path, None)       # something is still pending: retry next pass
             if self._variants_out:
+                self._subtitles()
+            if self._variants_out and (self.subtitles is None or self.subtitles.out):
                 for name, path, text in masters:
                     if self._changed(path):
                         if self.master_filter is not None:
@@ -354,7 +376,13 @@ class LivePublisher:
             info = {"variant": variant, "uri": seg.uri, "path": path, "duration": seg.duration,
                     "seq": seg.seq, "pts": ts_pts.first_pts(path),
                     "pdt": next((ln.split(":", 1)[1] for ln in seg.pre
-                                 if ln.startswith("#EXT-X-PROGRAM-DATE-TIME:")), None)}
+                                 if ln.startswith("#EXT-X-PROGRAM-DATE-TIME:")), None),
+                    "joined": "#EXT-X-DISCONTINUITY" in seg.pre}
+            if self.prepare is not None:
+                try:
+                    self.prepare(info)
+                except Exception as e:
+                    self.log(f"Input timing failed on {seg.uri}: {e}")
             if self.tagger is not None:
                 # Decided once, when the segment is published: its markers never change after.
                 try:
@@ -386,6 +414,9 @@ class LivePublisher:
         sent = self._send_bytes(name, render_playlist(header, ready, trailer if len(ready) == len(segments) else [],
                                                published, self.tagger, variant).encode("utf-8"))
         self._variants_out = self._variants_out or sent
+        if self.subtitles is not None and variant == self.sub_variant:
+            self._sub_args = (header, list(ready), trailer if len(ready) == len(segments) else [],
+                              {s.uri: published.get(s.uri, {}) for s in ready})
         # Forget segments that left the window (and delete them where the sink keeps one).
         window = {s.uri for s in segments}
         while order and order[0] not in window and len(order) > len(window) + self.window_grace:

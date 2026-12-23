@@ -4,6 +4,7 @@
  */
 import { adMarkersFrom } from './adMarkers'
 import { captionsFrom } from './captions'
+import { subtitlesFrom } from './subtitles'
 
 import type {
   EncodeOptions,
@@ -401,6 +402,7 @@ export function buildLivePrefill(job: JobDetail, mode: 'clone' | 'edit' = 'clone
     options: encodeOptionsFrom(job.options as Record<string, unknown> | null),
     adMarkers: adMarkersFrom((job.options as Record<string, unknown> | null)?.ad_markers),
     captions: captionsFrom((job.options as Record<string, unknown> | null)?.captions),
+    subtitles: subtitlesFrom((job.options as Record<string, unknown> | null)?.subtitles),
   }
 }
 

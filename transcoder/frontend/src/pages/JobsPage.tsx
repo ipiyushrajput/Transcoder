@@ -18,6 +18,7 @@ import { LiveAdControls } from '../components/LiveAdControls'
 import { LiveOverlays } from '../components/LiveOverlays'
 import { describeWindow, overlayLabel, overlaysFrom } from '../lib/overlays'
 import { smallestHeight } from '../lib/variant'
+import { subtitlesFrom } from '../lib/subtitles'
 import { describeAdMarkers } from '../lib/adMarkers'
 import {
   Card,
@@ -512,6 +513,12 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           )}
           {job.type === 'LIVE' && (job.options as Record<string, unknown>).ad_markers != null && (
             <Row label="Ad markers" value={describeAdMarkers((job.options as Record<string, unknown>).ad_markers)} />
+          )}
+          {job.type === 'LIVE' && subtitlesFrom((job.options as Record<string, unknown>).subtitles).mode !== 'off' && (
+            <Row label="Subtitle track" value={(() => {
+              const s = subtitlesFrom((job.options as Record<string, unknown>).subtitles)
+              return `${s.name ? `${s.name} (${s.language})` : s.language}, ${s.mode === 'input' ? 'from the input' : 'converted from captions'}`
+            })()} />
           )}
           {job.type === 'LIVE' && (job.options as Record<string, unknown>).captions != null && (
             <Row label="Captions" value={(() => {

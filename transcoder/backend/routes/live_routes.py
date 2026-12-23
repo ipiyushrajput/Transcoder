@@ -208,6 +208,12 @@ def _validate_channel_request(data: dict):
     if cc_error:
         return cc_error, 400
     if (data.get("output_type") or "HLS").upper() != "HLS":
+        data.pop("subtitles", None)
+    import live_subtitles
+    sub_error = live_subtitles.problem(data.get("subtitles"))
+    if sub_error:
+        return sub_error, 400
+    if (data.get("output_type") or "HLS").upper() != "HLS":
         data.pop("overlays", None)
         data.pop("overlays_on_air", None)
     if data.get("channel_id") and isinstance(data.get("overlays"), list):
