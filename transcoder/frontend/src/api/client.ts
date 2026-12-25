@@ -13,11 +13,14 @@ import type {
   JobDetail,
   JobsPage,
   LiveFormPayload,
+  LiveStatus,
   StartResult,
   Templates,
   ValidationResult,
   VodFormPayload,
 } from './types'
+
+import type { LiveOverlay, Overlay, OverlayType } from '../lib/overlays'
 
 const BASE_PATH = import.meta.env.BASE_URL.replace(/\/+$/, '')
 export const API_BASE: string = (import.meta.env.VITE_API_BASE as string | undefined) || `${BASE_PATH}/api`
@@ -58,7 +61,8 @@ async function request<T>(path: string, init?: RequestInit & { query?: Record<st
     response = await fetch(url, {
       ...init,
       signal: init?.signal ?? controller.signal,
-      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+      // A form upload sets its own content type (with the boundary).
+      headers: init?.body instanceof FormData ? init.headers : { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     })
   } catch (e) {
     throw new ApiError(
@@ -100,6 +104,8 @@ export const api = {
   health: () => request<HealthResponse>('/health'),
   templates: () => request<Templates>('/templates'),
   av1Encoders: () => request<Av1Info>('/av1-encoders'),
+  advancedOptions: () =>
+    request<{ vod: import('../lib/advanced').AdvancedField[]; live: import('../lib/advanced').AdvancedField[] }>('/options/advanced'),
   listJobs: (query: { page?: number; per_page?: number; type?: string; status?: string }) =>
     request<JobsPage>('/jobs', { query }),
   jobsSummary: () =>
@@ -110,6 +116,28 @@ export const api = {
     request<{ job_id: string; logs: string }>(`/jobs/${encodeURIComponent(jobId)}/logs`, { query: { tail, type } }),
   deleteJob: (jobId: string) =>
     request<{ message: string }>(`/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
+
+  // --- overlays ---
+  overlayTypes: () => request<{ types: OverlayType[]; max_overlays: number; live_lead_s: number }>('/overlays/types'),
+  uploadOverlayImage: (type: string, file: File) => {
+    const body = new FormData()
+    body.set('type', type)
+    body.set('file', file)
+    return request<{ id: string; width: number; height: number }>('/overlays/assets', { method: 'POST', body })
+  },
+  addOverlayImageUrl: (type: string, url: string) => post<{ id: string; width: number; height: number }>('/overlays/assets', { type, url }),
+  /** A JPEG of how the overlay looks; `body` is the JSON request. */
+  overlayPreview: async (body: string): Promise<Blob> => {
+    const r = await fetch(`${API_BASE}/overlays/preview`, {
+      method: 'POST', body, headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
+    })
+    if (r.ok) return r.blob()
+    const err = await r.json().catch(() => null)
+    throw new ApiError(err?.error ?? 'No preview', r.status)
+  },
+  getLiveOverlays: (id: string) => request<{ items: LiveOverlay[]; lead_s: number }>(`/live/${encodeURIComponent(id)}/overlays`),
+  setLiveOverlays: (id: string, overlays: Overlay[]) =>
+    request<{ items: LiveOverlay[]; lead_s: number }>(`/live/${encodeURIComponent(id)}/overlays`, { method: 'PUT', body: JSON.stringify({ overlays }) }),
 
   // --- VOD ---
   validateVodInput: (url: string) => post<ValidationResult>('/vod/validate-input', { url }),
@@ -125,6 +153,11 @@ export const api = {
   updateLive: (payload: LiveFormPayload & { channel_id: string; auto_start?: boolean }) =>
     post<StartResult & { was_running: boolean }>('/live/update', payload),
   stopLive: (channelId: string) => post<{ message: string }>('/live/stop', { channel_id: channelId }),
+  liveStatus: (channelId: string) => request<LiveStatus>(`/live/status/${encodeURIComponent(channelId)}`),
+  /** Starts ('out') or ends ('in') an ad break on the next segment. */
+  liveCue: (channelId: string, action: 'out' | 'in', duration?: number) =>
+    post<{ message: string; event_id: number }>(`/live/${encodeURIComponent(channelId)}/cue`,
+      duration ? { action, duration } : { action }),
 }
 
 export type { Job }

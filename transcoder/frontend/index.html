@@ -19,6 +19,17 @@
       rel="stylesheet"
     />
     <title>Transcoder · Samsung TV Plus</title>
+    <script>
+      // Theme before first paint (lib/theme.ts): saved choice, else the system setting.
+      (function () {
+        var t = null
+        try { t = localStorage.getItem('transcoder-theme') } catch (e) {}
+        if (t !== 'light' && t !== 'dark') {
+          try { t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light' } catch (e) { t = 'light' }
+        }
+        if (t === 'dark') document.documentElement.classList.add('dark')
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

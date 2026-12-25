@@ -10,11 +10,16 @@ from datetime import datetime
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
-from s3_uploader import (build_s3_client, start_live_upload_watcher, effective_s3_location,
-                         s3_playback_url)
+from s3_uploader import build_s3_client, effective_s3_location, s3_playback_url
+from live_publisher import LivePublisher, S3Sink, MediaPackageSink, LocalSink
+import live_cues
+import scte35
 from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
-from hls_input import resolve_live_input, should_loop
+from hls_input import resolve_live_input, should_loop, looks_like_hls
+import live_input_cues
+from live_input_cues import ManifestCueWatcher, InbandCueReader
+from live_timeline import FfmpegLog, InputTimeline
 import media
 
 _live_channels = {}
@@ -29,6 +34,9 @@ _channel_log_paths = {}  # channel_id -> log_path (survives cleanup for log retr
 _MIN_HEALTHY_RUN_SECONDS = 5.0
 _MAX_CONSECUTIVE_FAST_RESTARTS = 5
 _RESTART_BACKOFF_SECONDS = 2.0
+
+PREVIEW_FILE = "preview.jpg"
+OUTPUT_PREVIEW_FILE = "preview_output.jpg"
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _LOGS_DIR = str(get_settings().log_dir)
@@ -104,6 +112,19 @@ def build_live_hls_command(
     loop_input: bool = False,
     remote: Optional[dict] = None,
     resolved: Optional[dict] = None,
+    audio_url: Optional[str] = None,
+    preview_path: Optional[str] = None,
+    preview_height: int = 270,
+    preview_interval: float = 2.0,
+    copy_ts: bool = False,
+    scte35_out: Optional[str] = None,
+    captions: Optional[dict] = None,
+    advanced: Optional[dict] = None,
+    overlay_slots=None,
+    output_preview_path: Optional[str] = None,
+    pieces: bool = False,
+    log_info: bool = False,
+    caption_dir: Optional[str] = None,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
 
@@ -121,38 +142,100 @@ def build_live_hls_command(
     (-stream_loop -1), so the live output keeps running indefinitely. Callers
     decide whether looping applies (see hls_input.should_loop); this builder
     just emits the flag.
+
+    `audio_url` is a second input for the sound: an ABR master whose top variant names a
+    separate audio rendition (EXT-X-MEDIA TYPE=AUDIO) carries no audio in the video playlist.
+
+    `preview_path` adds a thumbnail of the input picture (before deinterlace and scaling),
+    rewritten every `preview_interval` seconds from the same decode: no second connection
+    to the input, a few kilobytes on disk.
+
+    `copy_ts` keeps the input's timestamps on the output (-copyts, no mux delay), so ad
+    markers read from the input land on the output segment with the same PTS.
+    `scte35_out` writes the input's SCTE-35 data stream, raw, to that path (a FIFO read by
+    live_input_cues.InbandCueReader).
+
+    `captions` (live_captions.plan): keep or drop embedded 608/708 captions, and list them
+    in the master playlist.
+
+    `pieces`: a keyframe wherever the source has one, and one small file per keyframe
+    (live_pieces.PieceJoiner makes the segments). `log_info`: the log live_timeline reads.
+    `caption_dir`: a tiny copy of the input picture with its captions (live_subtitles).
+
+    `advanced` (advanced_options.resolve(..., "live")): encoder, audio, packaging and input
+    settings; their defaults give the command this builder always produced.
     """
+    # Overlay slots (live_overlays.LiveOverlays) sit between the scaled rung and its encoder;
+    # `output_preview_path` is a thumbnail of what comes out of them.
+    import advanced_options as ao
+    adv = advanced if advanced is not None else ao.resolve({}, "live")
     num = len(variants)
     has_audio = True if resolved is None else bool(resolved.get("has_audio"))
+    if audio_url:
+        has_audio = True
+    audio_in = "1:a" if audio_url else "0:a"
+    outs = num + (1 if preview_path else 0)
+    split_labels = "".join(f"[v{i}]" for i in range(num)) + ("[vprev]" if preview_path else "")
 
     if resolved is not None:
         deint = f"{media.YADIF}," if resolved.get("deinterlace") else ""
-        filter_parts = [f"[0:v]{deint}split={num}{''.join(f'[v{i}]' for i in range(num))}"]
+        if preview_path or caption_dir:
+            # Both show the input as it arrives, so they branch off before deinterlace.
+            side = (["[vprev]"] if preview_path else []) + (["[vcc]"] if caption_dir else [])
+            filter_parts = [f"[0:v]split={1 + len(side)}[vin]{''.join(side)}", f"[vin]{deint}split={num}"
+                            + "".join(f"[v{i}]" for i in range(num))]
+        else:
+            filter_parts = [f"[0:v]{deint}split={num}{split_labels}"]
+        repack = ",ccrepack" if (captions or {}).get("keep") and (captions or {}).get("repack", True) else ""
         for i, v in enumerate(variants):
             filter_parts.append(
-                f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}[v{i}out]")
+                f"[v{i}]{media.filter_for_rung(v, resolved.get('aspect_mode', 'pad'))}{repack}"
+                + (f"[vr{i}]" if overlay_slots else f"[v{i}out]"))
+        if overlay_slots:
+            shown = None
+            if output_preview_path:
+                # The smallest rendition the thumbnail does not have to enlarge.
+                big = [i for i, v in enumerate(variants) if v["height"] >= preview_height]
+                shown = min(big or range(num), key=lambda i: variants[i]["height"] if big else -variants[i]["height"])
+            filter_parts += overlay_slots.chains(variants, 2 if audio_url else 1, shown)
+            if shown is not None:
+                filter_parts.append(preview_filter("[vfinal]", "[vfinalout]", preview_height, preview_interval))
     else:
-        filter_parts = [f"[0:v]split={num}{''.join(f'[v{i}]' for i in range(num))}"]
+        filter_parts = [f"[0:v]split={outs}{split_labels}"]
         for i, v in enumerate(variants):
             w, h = v["width"], v["height"]
             filter_parts.append(
                 f"[v{i}]scale=w={w}:h={h}:force_original_aspect_ratio=decrease,"
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[v{i}out]"
             )
+    if preview_path:
+        filter_parts.append(preview_filter("[vprev]", "[vprevout]", preview_height, preview_interval))
+    if caption_dir:
+        filter_parts.append("[vcc]scale=160:90:flags=fast_bilinear,format=yuv420p[vccout]")
     if has_audio:
+        afilters = ao.audio_filters(adv, loudnorm=bool(adv.get("live_loudnorm")))
+        if adv.get("live_loudnorm"):
+            afilters.append(f"loudnorm=I={float(adv.get('live_loudnorm_i') or -23):g}:LRA=7:TP=-2")
+        achain = ",".join(afilters + [f"asplit={num}"])
         filter_parts.append(
-            f"[0:a]asplit={num}{''.join(f'[a{i}out]' for i in range(num))}"
+            f"[{audio_in}]{achain}{''.join(f'[a{i}out]' for i in range(num))}"
         )
     filter_complex = "; ".join(filter_parts)
 
-    cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "warning"]
+    cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "info" if log_info else "warning"]
+    if log_info:
+        cmd.append("-nostats")
+    if copy_ts:
+        cmd.append("-copyts")
 
     # Read the input at its native frame rate. This is essential for a LIVE
     # output: without -re, a file or VOD playlist is transcoded as fast as the
     # CPU allows, so a 3s clip can emit hours of "live" segments in seconds
     # (and looping makes it unbounded). Live transports pace themselves, but
     # -re is harmless there and keeps one consistent path.
-    cmd.extend(["-re"])
+    if adv.get("realtime_read", True):
+        cmd.extend(["-re"])
+    cmd.extend(_input_options(adv, input_url, input_type))
 
     # For RTMP/SRT, avoid reconnect issues
     if input_type == "SRT":
@@ -167,6 +250,15 @@ def build_live_hls_command(
         cmd.extend(["-stream_loop", "-1"])
 
     cmd.extend(["-i", input_url])
+    if audio_url:
+        if adv.get("realtime_read", True):
+            cmd.extend(["-re"])
+        cmd.extend(_input_options(adv, audio_url, "HLS"))
+        if loop_input:
+            cmd.extend(["-stream_loop", "-1"])
+        cmd.extend(["-i", audio_url])
+    if overlay_slots:
+        cmd.extend(overlay_slots.inputs())
     cmd.extend(["-filter_complex", filter_complex])
 
     audio_opts = (resolved or {}).get("audio") or {}
@@ -202,10 +294,11 @@ def build_live_hls_command(
                   f"nal-hrd=cbr:bitrate={bitrate // 1000}:vbv-maxrate={maxrate // 1000}:"
                   f"vbv-bufsize={bufsize // 1000}")
             if codec == "libx264":
-                x264_params = f"rc-lookahead=16:bframes=2:ref={ref}:{rc}"
+                parts = ao.x26x_params(adv, codec) + [f"ref={ref}", rc]
                 if resolved is not None:
-                    x264_params += f":keyint={gop}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
-                cmd.extend([f"-x264-params:v:{i}", x264_params])
+                    parts += ao.gop_params(adv, gop) + ["repeat-headers=1"]
+                cmd.extend([f"-x264-params:v:{i}", ":".join(parts)])
+                cmd.extend(ao.tune_args(adv, i))
                 if str(profile or "auto").lower() != "auto":
                     prof = profile
                     if resolved is not None and "10" in v.get("pix_fmt", "") and \
@@ -216,10 +309,11 @@ def build_live_hls_command(
                     cmd.extend([f"-level:v:{i}", str(level)])
             elif codec == "libx265":
                 rc265 = rc.replace("nal-hrd=cbr:", "").replace(f"bitrate={bitrate // 1000}:", "")
-                x265_params = f"rc-lookahead=16:bframes=2:ref={ref}:{rc265}"
+                parts = ao.x26x_params(adv, codec) + [f"ref={ref}", rc265]
                 if resolved is not None:
-                    x265_params += f":keyint={gop}:min-keyint=1:scenecut=0:open-gop=0:repeat-headers=1"
-                cmd.extend([f"-x265-params:v:{i}", x265_params, f"-tag:v:{i}", "hvc1"])
+                    parts += ao.gop_params(adv, gop) + ["repeat-headers=1"]
+                cmd.extend([f"-x265-params:v:{i}", ":".join(parts), f"-tag:v:{i}", "hvc1"])
+                cmd.extend(ao.tune_args(adv, i))
             if crf_mode:
                 cmd.extend([f"-crf:v:{i}", str(v.get("crf"))])
             else:
@@ -228,6 +322,10 @@ def build_live_hls_command(
                 f"-g:v:{i}", str(gop),
                 f"-preset:v:{i}", str(v.get("preset") or preset),
             ])
+            if pieces:
+                cmd.extend([f"-force_key_frames:v:{i}", "source", f"-forced-idr:v:{i}", "1"])
+            if captions is not None and codec in ("libx264", "libx265"):
+                cmd.extend([f"-a53cc:v:{i}", "1" if captions.get("keep") else "0"])
 
         if resolved is not None:
             # Frame rate comes from the fps filter in the graph.
@@ -246,13 +344,20 @@ def build_live_hls_command(
                 cmd.extend([f"-ar:a:{i}", str(sr)])
             if audio_opts.get("channels"):
                 cmd.extend([f"-ac:a:{i}", str(audio_opts["channels"])])
+            if adv.get("audio_language"):
+                cmd.extend([f"-metadata:s:a:{i}", f"language={adv['audio_language']}"])
 
+    signal_cc = bool((captions or {}).get("signal"))
     stream_map = " ".join(
         (f"v:{i},a:{i}" if has_audio else f"v:{i}")
+        + (",ccgroup:cc" if signal_cc else "")
         + f",name:{v.get('name') or str(v.get('height', i)) + 'p'}"
         for i, v in enumerate(variants)
     )
     cmd.extend(["-var_stream_map", stream_map])
+    if signal_cc:
+        import live_captions
+        cmd.extend(["-cc_stream_map", live_captions.cc_stream_map(captions)])
 
     use_av1 = variants_use_av1(variants)
 
@@ -283,7 +388,7 @@ def build_live_hls_command(
                 "-hls_segment_filename", f"{base}/{stem}_%v_%05d.ts",
             ])
         cmd.append(f"{base}/{stem}_%v.m3u8")
-        return cmd
+        return cmd + preview_output_args("[vprevout]", preview_path)
 
     # AV1 cannot be carried in MPEG-TS: switch the whole output to fragmented
     # MP4 (CMAF) when any variant is AV1. fMP4 is valid for AVC/HEVC too, so a
@@ -294,39 +399,137 @@ def build_live_hls_command(
     # the init segment, so a Windows path would leave the init in the process
     # CWD (init 404). Bare names + cwd fixes it on every OS. TS output keeps the
     # existing absolute paths (no init segment, so it is unaffected).
-    if use_av1:
-        seg_ext = _av1_segment_ext(variants)
+    if copy_ts:
+        cmd.extend(["-muxdelay", "0", "-muxpreload", "0"])
+    # AV1 needs fMP4; other ladders use the container chosen in Advanced (MPEG-TS by default).
+    fmp4 = use_av1 or adv.get("hls_segment_type") == "fmp4"
+    flags = hls_flags
+    for flag, on in (("program_date_time", adv.get("program_date_time")),
+                     ("independent_segments", adv.get("independent_segments"))):
+        if on and flag not in flags.split("+"):
+            flags = f"{flags}+{flag}" if flags else flag
+    common = ["-f", "hls", "-start_number", str(int(adv.get("start_number") or 1)),
+              "-hls_time", "0.1" if pieces else str(segment_size),
+              "-hls_list_size", "200" if pieces else str(hls_list_size), "-master_pl_name", f"{master_filename}.m3u8", "-hls_flags", flags]
+    if fmp4:
+        seg_ext = _av1_segment_ext(variants) if use_av1 else "m4s"
         variant_playlist = "live_%v.m3u8"
-        cmd.extend([
-            "-f", "hls",
-            "-start_number", "1",
-            "-hls_time", str(segment_size),
-            "-hls_list_size", str(hls_list_size),
-            "-master_pl_name", f"{master_filename}.m3u8",
-            "-hls_flags", hls_flags,
+        cmd.extend(common + [
             "-hls_segment_type", "fmp4",
             "-hls_fmp4_init_filename", "init_%v.mp4",
             "-hls_segment_filename", f"seg_%v_%05d.{seg_ext}",
         ])
     else:
         variant_playlist = os.path.join(output_dir, "live_%v.m3u8")
-        cmd.extend([
-            "-f", "hls",
-            "-start_number", "1",
-            "-hls_time", str(segment_size),
-            "-hls_list_size", str(hls_list_size),
-            "-master_pl_name", f"{master_filename}.m3u8",
-            "-hls_flags", hls_flags,
+        cmd.extend(common + [
             "-hls_segment_type", "mpegts",
             "-hls_segment_filename", os.path.join(output_dir, "seg_%v_%05d.ts"),
         ])
 
     cmd.append(variant_playlist)
-    return cmd
+    return (cmd + preview_output_args("[vprevout]", preview_path)
+            + (preview_output_args("[vfinalout]", output_preview_path) if overlay_slots else [])
+            + caption_output_args(caption_dir)
+            + scte35_output_args(scte35_out))
+
+
+def _input_options(adv: dict, url: str, input_type: str) -> List[str]:
+    """Per-input options from the advanced settings (placed before that input's -i)."""
+    out: List[str] = []
+    u = (url or "").lower()
+    if u.startswith(("http://", "https://")):
+        if (input_type or "").upper() == "HLS" or u.split("?", 1)[0].endswith(".m3u8"):
+            if int(adv.get("live_start_index", -3)) != -3:
+                out += ["-live_start_index", str(int(adv["live_start_index"]))]
+        if adv.get("reconnect"):
+            out += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+                    "-reconnect_delay_max", str(int(adv.get("reconnect_delay_max") or 10))]
+    if int(adv.get("rw_timeout") or 0) > 0 and not u.startswith(("udp://", "rtp://")):
+        out += ["-rw_timeout", str(int(adv["rw_timeout"]) * 1_000_000)]
+    return out
+
+
+def caption_output_args(directory: Optional[str]) -> List[str]:
+    if not directory:
+        return []
+    return ["-map", "[vccout]", "-an", "-sn", "-dn", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "60k",
+            "-a53cc", "1", "-bf", "0", "-threads", "1", "-force_key_frames", "expr:gte(t,n_forced*2)",
+            "-f", "segment", "-segment_time", "2", "-segment_format", "mpegts",
+            os.path.join(directory, "cc_%08d.ts")]
+
+
+def scte35_output_args(path: Optional[str]) -> List[str]:
+    """The input's first SCTE-35 data stream, unchanged, as raw sections."""
+    if not path:
+        return []
+    return ["-map", "0:d:0", "-c:d", "copy", "-f", "data", path]
+
+
+def preview_filter(src: str, dst: str, height: int = 270, interval: float = 2.0) -> str:
+    """One small frame every `interval` seconds, scaled to `height` lines (even width)."""
+    interval = min(max(float(interval or 2.0), 0.5), 10.0)
+    height = int(height or 270) // 2 * 2 or 270
+    return f"{src}fps=1/{interval:g},scale=-2:{height}:flags=fast_bilinear,format=yuvj420p{dst}"
+
+
+def preview_output_args(label: str, preview_path: Optional[str]) -> List[str]:
+    """A JPEG rewritten in place (atomically: written to a temp name, then renamed), so a
+    reader never sees half a picture."""
+    if not preview_path:
+        return []
+    return ["-map", label, "-an", "-sn", "-dn", "-c:v", "mjpeg", "-q:v", "6",
+            "-f", "image2", "-update", "1", "-atomic_writing", "1", preview_path]
 
 
 LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
-                    "audio_sample_rate", "audio_channels")
+                    "audio_sample_rate", "audio_channels", "ad_markers", "captions", "advanced",
+                    "overlays", "overlays_on_air", "subtitles")
+
+
+class InputRun:
+    """One FFmpeg run of a channel whose input is followed: when its first segment is ready,
+    the input's and the output's clocks are tied together."""
+
+    def __init__(self, timeline, cues, log):
+        self.timeline, self.cues, self.log = timeline, cues, log
+        self.watcher = self.text = self.store = None
+        self.runs, self._pts, self._done = 1, None, False
+
+    def restart(self) -> None:
+        self.runs, self._pts, self._done = self.runs + 1, None, False
+        if self.timeline:
+            self.timeline.reset()
+        for x in (self.watcher, self.text):
+            if x is not None:
+                x.restart()
+
+    def first_output(self, info: dict) -> None:
+        """Called for new output; acts on the first of a run (its later calls retry)."""
+        if self._done or info.get("pts") is None or (self.runs > 1 and self._pts is None and not info.get("joined")):
+            return
+        if self._pts is None:
+            self._pts = info["pts"]
+            if self.runs > 1:
+                self.cues.input_restarted()
+                if self.store:
+                    self.store.new_run()
+        if self.text is not None and hasattr(self.text, "first_output"):
+            self.text.first_output(self._pts)
+        if self.timeline is None:
+            self._done = self.text is None or self.text._shift is not None
+            return
+        if self.watcher is None or not self.watcher.polled.wait(5) or not self.timeline.anchor(self._pts):
+            return
+        self._done = True
+        self.watcher.anchored(self._pts)
+
+
+def exact_cuts_possible(resolved: dict, adv: dict) -> bool:
+    """Pieces are joined as MPEG-TS, and every source keyframe must reach every rendition."""
+    fps = resolved["probe"].get("fps")
+    return bool(fps) and adv.get("hls_segment_type") != "fmp4" and not adv.get("open_gop") and all(
+        (r.get("video_codec") or "libx264") in ("libx264", "libx265") and abs(float(r["fps"]) - float(fps)) < 0.01
+        for r in resolved["rungs"])
 
 
 def _needs_probe(cfg: dict) -> bool:
@@ -341,7 +544,18 @@ def _needs_probe(cfg: dict) -> bool:
     return False
 
 
-def resolve_live_params(cfg: dict, source_url: str, log=logging.info) -> dict:
+def _carries_ts(url: str, input_type: str) -> bool:
+    """Inputs whose SCTE-35 (if any) arrives in an MPEG-TS PID FFmpeg can hand over:
+    SRT, UDP, RTP and TS over HTTP. RTMP (FLV) has none; HLS markers are read from the
+    playlist instead."""
+    u = (url or "").lower()
+    if u.startswith(("srt://", "udp://", "rtp://")):
+        return True
+    return (input_type or "").upper() not in ("HLS", "RTMP") and u.split("?", 1)[0].endswith(".ts")
+
+
+def resolve_live_params(cfg: dict, source_url: str, log=logging.info,
+                        audio_url: Optional[str] = None, force_probe: bool = False) -> dict:
     """Probe the input and resolve every follow-source value for the live command.
 
     Raises media.ResolveError when a value that must follow the source cannot be read.
@@ -350,7 +564,7 @@ def resolve_live_params(cfg: dict, source_url: str, log=logging.info) -> dict:
     opts = {k: cfg[k] for k in LIVE_OPTION_KEYS if k in cfg}
     push_input = str(source_url).lower().startswith(("rtmp://", "rtmps://", "srt://", "udp://", "rtsp://"))
     try:
-        if push_input and not _needs_probe(cfg):
+        if push_input and not _needs_probe(cfg) and not force_probe:
             # A live push source may accept a single connection: do not spend it on a probe
             # when every rendition has fixed values.
             raise media.ResolveError("not probed (fixed ladder on a live push input)")
@@ -363,9 +577,30 @@ def resolve_live_params(cfg: dict, source_url: str, log=logging.info) -> dict:
         log(f"Input probe failed ({e}); using the ladder's fixed values.")
         probe = {"has_video": True, "has_audio": True, "fps": None, "bit_depth": 8,
                  "color_range": "tv", "is_interlaced": None}
+    if audio_url:
+        # The video playlist has no sound: the audio rendition is its own input.
+        probe = dict(probe, has_audio=True)
+        try:
+            aprobe = media.probe_media(audio_url)
+            for k in ("audio_codec", "audio_sample_rate", "audio_channels", "audio_layout"):
+                if aprobe.get(k):
+                    probe[k] = aprobe[k]
+            log(f"Audio rendition: {aprobe.get('audio_codec')} {aprobe.get('audio_sample_rate')} Hz, "
+                f"{aprobe.get('audio_channels')} ch")
+        except media.ResolveError as e:
+            log(f"Audio rendition probe failed ({e}); using the fixed audio values.")
     variants = [dict(v) for v in cfg.get("variants") or []]
     rungs = media.resolve_variants(variants, opts, probe, seg)
-    return {"rungs": rungs, "audio": media.resolve_audio(opts, probe, variants),
+    import live_captions
+    cc_cfg = live_captions.normalize(cfg.get("captions"))
+    detected = None
+    if cc_cfg["mode"] == "auto" and not push_input and probe.get("has_video", True) and "codec" in probe:
+        detected = media.detect_closed_captions(source_url)
+        log("Embedded captions: " + ("found" if detected else "none found" if detected is False else "not checked"))
+    captions = live_captions.plan(cc_cfg, detected)
+    if captions["keep"] and any(is_av1(r.get("video_codec", "")) for r in rungs):
+        log("AV1 renditions cannot carry embedded captions; they are dropped on those renditions.")
+    return {"rungs": rungs, "captions": captions, "audio": media.resolve_audio(opts, probe, variants),
             "deinterlace": media.should_deinterlace(opts.get("deinterlace", "auto"), probe),
             "aspect_mode": opts.get("aspect_mode") or "pad",
             "has_audio": bool(probe.get("has_audio", True)), "probe": probe}
@@ -376,17 +611,26 @@ def build_live_rtmp_passthrough_command(
     rtmp_output_url: str,
     ffmpeg_path: str = "ffmpeg",
     loop_input: bool = False,
+    preview_path: Optional[str] = None,
+    preview_height: int = 270,
+    preview_interval: float = 2.0,
 ) -> List[str]:
-    """Simple RTMP passthrough / re-stream command."""
+    """Simple RTMP passthrough / re-stream command. With `preview_path`, the video is also
+    decoded for the thumbnail (the re-stream itself stays a copy)."""
     cmd = [ffmpeg_path, "-y", "-hide_banner", "-re"]
     if loop_input:
         cmd.extend(["-fflags", "+genpts", "-stream_loop", "-1"])
     cmd.extend([
         "-i", input_url,
+        "-map", "0:v?", "-map", "0:a?",
         "-c", "copy",
         "-f", "flv",
         rtmp_output_url,
     ])
+    if preview_path:
+        cmd.extend(["-filter_complex",
+                    preview_filter("[0:v]", "[vprevout]", preview_height, preview_interval)])
+        cmd.extend(preview_output_args("[vprevout]", preview_path))
     return cmd
 
 
@@ -411,19 +655,15 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     work_root.mkdir(parents=True, exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_", dir=str(work_root))
 
-    # Where segments go:
-    #   LOCAL        -> the channel's directory (under TRANSCODER_OUTPUT_ROOT on a server);
-    #   S3           -> a staging directory in the work dir; each segment is uploaded and
-    #                   deleted as soon as it is complete, the directory removed on stop;
-    #   MEDIAPACKAGE -> pushed straight to the ingest URL with HTTP PUT; nothing on disk.
+    # FFmpeg writes every HLS output into the staging directory; the live publisher sends
+    # each segment and playlist on to the destination and deletes it here:
+    #   S3           -> the bucket (instance role);
+    #   MEDIAPACKAGE -> the ingest URL, HTTP PUT with digest auth;
+    #   LOCAL        -> the channel's folder (under TRANSCODER_OUTPUT_ROOT on a server).
+    # So ad markers can be written into the playlists (and SCTE-35 into the segments) on
+    # the way out, and only a few seconds of output are ever on this disk.
     dest = channel_config.get("output_destination", "LOCAL").upper()
-    _local_path = channel_config.get("local_path", "").strip()
-    if dest == "LOCAL" and _local_path:
-        output_dir = _local_path
-    elif dest == "MEDIAPACKAGE":
-        output_dir = tmp_dir          # only FFmpeg's working directory; it writes nothing here
-    else:
-        output_dir = os.path.join(tmp_dir, "hls")
+    output_dir = os.path.join(tmp_dir, "hls")
     os.makedirs(output_dir, exist_ok=True)
 
     input_url = channel_config["input_url"]
@@ -454,6 +694,33 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         logging.info(f"[LIVE:{name}] ABR master resolved -> {sel.get('resolution')} "
                      f"({sel.get('bandwidth')} bps): {resolution['url']}")
     source_url = resolution.get("url") or input_url
+    audio_url = resolution.get("audio_url")
+    preview_path = os.path.join(tmp_dir, PREVIEW_FILE)
+    slots = build_cmd = pieces_dir = None
+    import advanced_options
+    adv_live = advanced_options.resolve(channel_config.get("advanced"), "live")
+    ad_cfg = live_cues.normalize(channel_config.get("ad_markers"))
+    passthrough = output_type == "HLS" and ad_cfg["input"] == "passthrough"
+    scte35_fifo = None
+    import live_subtitles
+    sub_cfg = live_subtitles.normalize(channel_config.get("subtitles")) if output_type == "HLS" else \
+        live_subtitles.normalize(None)
+    sub_track = None
+    if sub_cfg["mode"] == "input":
+        sub_track = live_subtitles.pick_track(resolution.get("renditions"), sub_cfg["language"])
+        if sub_track is None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return {"success": False, "error": "The input has no subtitle track. Use the URL of an HLS master "
+                                               "playlist that lists one, or convert its closed captions."}
+        logging.info(f"[LIVE:{name}] Input subtitles: {sub_track.get('name')} ({sub_track.get('language')})")
+    # An HLS input whose segments must be found again in the output (ad markers, subtitles).
+    timeline = None
+    if output_type == "HLS" and looks_like_hls(source_url, input_type) and (passthrough or sub_track):
+        timeline = InputTimeline(log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+    caption_dir = None
+    if sub_cfg["mode"] == "captions":
+        caption_dir = os.path.join(tmp_dir, "cc")
+        os.makedirs(caption_dir)
 
     # Looping only applies to a source that actually ends.
     loop_requested = bool(channel_config.get("loop_input", False))
@@ -471,35 +738,72 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": "RTMP output URL required"}
         ffmpeg_cmd = build_live_rtmp_passthrough_command(
-            source_url, rtmp_url, ffmpeg_path, loop_input=loop_active)
+            source_url, rtmp_url, ffmpeg_path, loop_input=loop_active, preview_path=preview_path)
     else:
         hls_list_size = int(channel_config.get("hls_list_size", 6))
-        hls_flags = channel_config.get("hls_flags", "delete_segments+append_list")
-        remote = None
-        if dest == "S3":
-            hls_flags = staged_hls_flags(hls_flags)
-        elif dest == "MEDIAPACKAGE":
+        requested_flags = channel_config.get("hls_flags", "delete_segments+append_list")
+        hls_flags = staged_hls_flags(requested_flags)
+        if live_cues.needs_program_date_time(channel_config.get("ad_markers")) and \
+                "program_date_time" not in hls_flags:
+            hls_flags += "+program_date_time"          # EXT-X-DATERANGE needs START-DATE
+        if (timeline or caption_dir) and "append_list" not in hls_flags:
+            hls_flags += "+append_list"                 # marks where a new FFmpeg run starts
+        if dest == "MEDIAPACKAGE":
             try:
-                remote = mediapackage_target(channel_config.get("mediapackage_url", ""),
-                                             channel_config.get("mediapackage_user", ""),
-                                             channel_config.get("mediapackage_password", ""))
+                target = mediapackage_target(channel_config.get("mediapackage_url", ""))
             except ValueError as e:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 return {"success": False, "error": str(e)}
-            # MediaPackage keeps its own window; there is nothing local to delete.
-            hls_flags = "+".join(f for f in hls_flags.split("+") if f and f != "delete_segments") or "append_list"
+            # The ingest URL names the channel's master playlist (…/channel).
+            master_filename = target["stem"]
         try:
             resolved = resolve_live_params(channel_config, source_url,
-                                           log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+                                           log=lambda m: logging.info(f"[LIVE:{name}] {m}"),
+                                           audio_url=audio_url,
+                                           force_probe=passthrough and _carries_ts(source_url, input_type))
         except (media.ResolveError, ValueError) as e:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": str(e)}
         logging.info(f"[LIVE:{name}] Resolved rungs: " + ", ".join(
             f"{r['name']} {r['width']}x{r['height']}@{media.fps_str(r['fps'])} gop={r['gop_frames']} "
             f"{r['pix_fmt']}" for r in resolved["rungs"]))
-        ffmpeg_cmd = build_live_hls_command(
+        if passthrough and resolved["probe"].get("has_scte35") and _carries_ts(source_url, input_type):
+            scte35_fifo = os.path.join(tmp_dir, "scte35.fifo")
+            logging.info(f"[LIVE:{name}] The input carries SCTE-35: in-band markers are passed through")
+        # Input timestamps are kept only for a TS feed (one clock, in-band markers). A playlist
+        # may join shows with clocks of their own: the timeline follows those instead.
+        copy_ts = passthrough and _carries_ts(source_url, input_type)
+        exact = passthrough and bool(timeline or scte35_fifo) and exact_cuts_possible(resolved, adv_live)
+        if passthrough and not exact:
+            logging.info(f"[LIVE:{name}] Ad markers go to the nearest segment (exact cuts need H.264/HEVC in "
+                         f"MPEG-TS at the source's frame rate)")
+        if exact:
+            pieces_dir = os.path.join(tmp_dir, "pieces")
+            os.makedirs(pieces_dir)
+        if channel_config.get("overlays") or channel_config.get("overlays_on_air"):
+            from live_overlays import LiveOverlays
+            try:
+                slots = LiveOverlays(channel_config.get("overlays"), resolved["rungs"], resolved["probe"], tmp_dir,
+                                     start_time=(resolved["probe"].get("start_time") or 0.0) if copy_ts else None,
+                                     log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+            except Exception as e:
+                logging.exception(f"[LIVE:{name}] Overlays could not be prepared")
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return {"success": False, "error": f"The overlays could not be prepared: {e}"}
+        # Built again for a loop relaunch: all-time overlays are part of the graph.
+        build_cmd = lambda: build_live_hls_command(  # noqa: E731
+            overlay_slots=slots,
+            output_preview_path=os.path.join(tmp_dir, OUTPUT_PREVIEW_FILE) if slots else None,
+            copy_ts=copy_ts,
+            pieces=bool(pieces_dir),
+            log_info=timeline is not None,
+            caption_dir=caption_dir,
+            scte35_out=scte35_fifo,
+            captions=resolved.get("captions"),
+            advanced=adv_live,
+            preview_height=int(adv_live.get("preview_height") or 270),
             input_url=source_url,
-            output_dir=output_dir,
+            output_dir=pieces_dir or output_dir,
             variants=resolved["rungs"],
             resolved=resolved,
             segment_size=segment_size,
@@ -509,9 +813,13 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             hls_flags=hls_flags,
             ffmpeg_path=ffmpeg_path,
             input_type=input_type,
-            loop_input=loop_active,
-            remote=remote,
+            # With a timeline the supervisor restarts FFmpeg instead: a pass inside FFmpeg
+            # would repeat the input's clock unseen.
+            loop_input=loop_active and timeline is None,
+            audio_url=audio_url,
+            preview_path=preview_path,
         )
+        ffmpeg_cmd = build_cmd()
 
     safe_name = _sanitize_filename(name)
     # The id is part of the name: two channels with the same name never share a log.
@@ -520,28 +828,98 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     logging.info(f"[LIVE:{name}] FFmpeg cmd: {redact(' '.join(ffmpeg_cmd))}")
     logging.info(f"[LIVE:{name}] FFmpeg log: {log_path}")
 
-    # Start S3 watcher
-    observer = handler = periodic = None
+    publisher = subtitles = run = None
     s3_client = None
-    if dest == "S3" and output_type == "HLS":
-        bucket, s3_prefix = effective_s3_location(channel_config, name)
+    cues = None
+    if output_type == "HLS":
+        # Every HLS channel has a cue engine, so an operator can insert a break at any time;
+        # with no breaks it adds nothing to the output.
+        cues = live_cues.CueEngine(channel_config.get("ad_markers"),
+                                   log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
         try:
-            s3_client = build_s3_client()
-            observer, handler, periodic = start_live_upload_watcher(
-                output_dir, bucket, s3_prefix, s3_client, delete_after_upload=True)
-            logging.info(f"[LIVE:{name}] Uploading to s3://{bucket}/{s3_prefix} "
-                         f"(segments deleted locally once uploaded)")
+            sink, where = _build_sink(channel_config, dest, name)
+            if isinstance(sink, S3Sink):
+                s3_client = sink.client
+            # MediaPackage reads ad markers from SCTE-35 inside the segments; other
+            # destinations get it too once ad markers are in use (downstream packagers).
+            hook = None
+            if dest == "MEDIAPACKAGE" or live_cues.is_active(channel_config.get("ad_markers")):
+                hook = scte35.InbandWriter()
+            if slots:
+                write_scte = hook
+
+                def hook(info, write=write_scte):
+                    slots.segment(info)
+                    if write:
+                        write(info)
+            cc_plan = (resolved or {}).get("captions") if output_type == "HLS" else None
+            import live_master
+            rates = {f"live_{r['name']}.m3u8": float(r["fps"]) for r in resolved["rungs"]}
+            cc_name = cc_plan.get("name") if cc_plan and cc_plan.get("signal") else None
+
+            def master_filter(text):
+                return live_master.complete(text, rates, cc_name, sub_cfg if subtitles else None)
+            log_info = lambda m: logging.info(f"[LIVE:{name}] {m}")  # noqa: E731
+            if timeline is not None or caption_dir:
+                run = InputRun(timeline, cues, log_info)
+            joiner = None
+            if pieces_dir:
+                from live_pieces import PieceJoiner
+                joiner = PieceJoiner(pieces_dir, output_dir, segment_size, hls_list_size,
+                                     int(adv_live.get("start_number") or 1), breaks=cues.cut_points,
+                                     master_name=f"{master_filename}.m3u8", on_start=run.first_output if run else None)
+            publisher = LivePublisher(output_dir, sink, master_name=f"{master_filename}.m3u8", tagger=cues,
+                                      segment_hook=hook, master_filter=master_filter, joiner=joiner,
+                                      prepare=run.first_output if run and not joiner else None,
+                                      log=lambda m: logging.warning(f"[LIVE:{name}] {m}"))
+            if sub_cfg["mode"] != "off":
+                store = live_subtitles.CueStore()
+                if sub_track:
+                    subtitles = live_subtitles.InputSubtitles(sub_track["url"], timeline, store,
+                                                              live_input_cues._http_text, log=log_info)
+                else:
+                    subtitles = live_subtitles.CaptionText(caption_dir, store, ffmpeg_path, sub_cfg["channel"],
+                                                           log=log_info)
+                run.text = subtitles
+                run.store = store
+                publisher.follow_subtitles(live_subtitles.SubtitleTrack(
+                    sub_cfg, publisher._send_bytes, sink.delete, subtitles, store, log=log_info),
+                    f"live_{resolved['rungs'][0]['name']}")
+            publisher.start()
+            logging.info(f"[LIVE:{name}] Publishing to {where} (segments removed here once sent)")
         except Exception as e:
-            # Without the uploader, segments would pile up on this server and never reach
-            # S3: refuse to start instead.
-            logging.error(f"[LIVE:{name}] S3 uploader could not start: {e}")
+            # Without the publisher, segments would pile up on this server and never reach
+            # the destination: refuse to start instead.
+            logging.error(f"[LIVE:{name}] Output publisher could not start: {e}")
             shutil.rmtree(tmp_dir, ignore_errors=True)
-            return {"success": False, "error": f"S3 upload could not start: {e}"}
+            return {"success": False, "error": f"The output could not be set up: {e}"}
+
+    watcher = inband = None
+    if output_type == "HLS" and (passthrough or timeline):
+        log_cue = lambda m: logging.info(f"[LIVE:{name}] {m}")  # noqa: E731
+        try:
+            if looks_like_hls(source_url, input_type):
+                from safety import check_input_url
+                watcher = ManifestCueWatcher(source_url, cues if passthrough else None, ad_cfg["triggers"],
+                                             log=log_cue, timeline=timeline,
+                                             guard=lambda u: check_input_url(u, "Segment URL"))
+                if run:
+                    run.watcher = watcher
+                watcher.start()
+                logging.info(f"[LIVE:{name}] Following the input playlist"
+                             f"{' and its ad markers' if passthrough else ''}")
+            if sub_track:
+                subtitles.start()
+            if scte35_fifo:
+                inband = InbandCueReader(scte35_fifo, cues, ad_cfg["triggers"], log=log_cue).start()
+        except Exception as e:
+            logging.error(f"[LIVE:{name}] Input ad markers could not be read: {e}")
 
     # For fMP4/AV1 output we use bare filenames, so run ffmpeg with cwd=output
     # dir (see build_live_hls_command) — this keeps the init segment and media
     # segments together regardless of OS path separators.
-    ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants) or dest == "MEDIAPACKAGE")) else None
+    ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants)
+                                                      or adv_live.get("hls_segment_type") == "fmp4")) else None
     from logging_setup import rotate_channel_log
     try:
         os.makedirs(_LOGS_DIR, exist_ok=True)
@@ -549,10 +927,11 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         # Append mode (O_APPEND): after logrotate's copytruncate FFmpeg writes at the new end
         # of the file instead of its old offset (which left the file full of NUL bytes).
         with open(log_path, "a") as log_f:
-            process = subprocess.Popen(ffmpeg_cmd, stdout=log_f, stderr=log_f, cwd=ff_cwd)
+            process = _spawn(ffmpeg_cmd, log_f, ff_cwd, slots, timeline)
     except Exception as e:
         logging.error(f"[LIVE:{name}] FFmpeg could not start: {e}")
-        _stop_watchers({"observer": observer, "handler": handler, "periodic": periodic})
+        _stop_watchers({"publisher": publisher, "cue_watcher": watcher, "inband": inband, "overlays": slots,
+                        "subtitles": subtitles})
         shutil.rmtree(tmp_dir, ignore_errors=True)
         _channel_log_paths.pop(channel_id, None)
         return {"success": False, "error": f"FFmpeg could not start: {e}"}
@@ -565,9 +944,10 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "output_dir": output_dir,
         "log_path": log_path,
         "channel_config": channel_config,
-        "observer": observer,
-        "handler": handler,
-        "periodic": periodic,
+        "publisher": publisher,
+        "cues": cues,
+        "cue_watcher": watcher,
+        "inband": inband,
         "s3_client": s3_client,
         "started_at": datetime.utcnow().isoformat(),
         "status": "RUNNING",
@@ -581,6 +961,14 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "restart_count": 0,
         "manual_stop": False,
         "source_url": source_url,
+        "audio_url": audio_url,
+        "selected_variant": resolution.get("selected_variant"),
+        "preview_path": preview_path,
+        "overlays": slots,
+        "build_cmd": build_cmd,
+        "subtitles": subtitles,
+        "timeline": timeline,
+        "run": run,
     }
 
     if db_update_callback:
@@ -598,6 +986,25 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     }
 
 
+def _build_sink(cfg: dict, dest: str, name: str):
+    """(sink, description) for a channel's HLS destination."""
+    if dest == "S3":
+        bucket, prefix = effective_s3_location(cfg, name)
+        if not bucket:
+            raise ValueError("no S3 bucket (job s3_bucket or S3_BUCKET)")
+        return S3Sink(build_s3_client(), bucket, prefix), f"s3://{bucket}/{prefix}"
+    if dest == "MEDIAPACKAGE":
+        target = mediapackage_target(cfg.get("mediapackage_url", ""))
+        return (MediaPackageSink(target["base"], cfg.get("mediapackage_user", ""),
+                                 cfg.get("mediapackage_password", "")),
+                f"MediaPackage {target['base']}/{target['stem']}.m3u8")
+    local = (cfg.get("local_path") or "").strip()
+    if not local:
+        raise ValueError("no output folder")
+    keep_window = "delete_segments" in (cfg.get("hls_flags") or "delete_segments")
+    return LocalSink(local, keep_window=keep_window), local
+
+
 def _build_live_playback_url(config: dict) -> str:
     dest = config.get("output_destination", "LOCAL").upper()
     master = config.get("master_filename", "live")
@@ -611,8 +1018,20 @@ def _build_live_playback_url(config: dict) -> str:
 
 
 def _stop_watchers(pinfo: dict):
-    """Stop the S3 uploader after one last sweep, so the final segment and the final
-    playlist reach S3 before the staging directory is deleted."""
+    """Stop the publisher after one last pass, so the final segment and the final playlist
+    reach the destination before the staging directory is deleted."""
+    for key in ("cue_watcher", "inband", "overlays", "subtitles"):
+        if pinfo.get(key) is not None:
+            try:
+                pinfo[key].stop()
+            except Exception as e:
+                logging.warning(f"{key} stop error: {e}")
+    pub = pinfo.get("publisher")
+    if pub is not None:
+        try:
+            pub.stop(final_scan=True)
+        except Exception as e:
+            logging.warning(f"Publisher stop error: {e}")
     try:
         if pinfo.get("periodic"):
             pinfo["periodic"].stop()
@@ -633,8 +1052,21 @@ def _relaunch_ffmpeg(pinfo: dict, name: str):
         log_f.write(f"\n--- Loop restart #{pinfo['restart_count']} "
                     f"{datetime.utcnow().isoformat()} ---\n")
         log_f.flush()
-        return subprocess.Popen(pinfo["ffmpeg_cmd"], stdout=log_f, stderr=log_f,
-                                cwd=pinfo.get("ffmpeg_cwd"))
+        slots = pinfo.get("overlays")
+        if slots:
+            pinfo["ffmpeg_cmd"] = pinfo["build_cmd"]()
+        if pinfo.get("run"):
+            pinfo["run"].restart()
+        return _spawn(pinfo["ffmpeg_cmd"], log_f, pinfo.get("ffmpeg_cwd"), slots, pinfo.get("timeline"))
+
+
+def _spawn(cmd, log_f, cwd, slots, timeline):
+    """Start FFmpeg, logging to `log_f`; with a timeline, its log is read on the way there."""
+    process = (slots.spawn if slots else subprocess.Popen)(
+        cmd, stdout=log_f, stderr=subprocess.PIPE if timeline else log_f, cwd=cwd)
+    if timeline:
+        FfmpegLog(process.stderr, log_f.name, timeline).start()
+    return process
 
 
 def _monitor_live_channel(channel_id: str, db_update_callback=None):
@@ -824,7 +1256,70 @@ def get_live_channel_status(channel_id: str) -> dict:
         "loop_requested": pinfo.get("loop_requested", False),
         "restart_count": pinfo.get("restart_count", 0),
         "source_url": pinfo.get("source_url"),
+        "audio_url": pinfo.get("audio_url"),
+        "selected_variant": _variant_summary(pinfo.get("selected_variant")),
+        "preview": bool(pinfo.get("preview_path")),
+        "ad_markers": pinfo["cues"].status() if pinfo.get("cues") else None,
+        "overlays": pinfo["overlays"].status() if pinfo.get("overlays") else None,
     }
+
+
+def live_overlays_of(channel_id: str):
+    """The overlay controller of a channel running here, or None."""
+    return (_live_channels.get(channel_id) or {}).get("overlays")
+
+
+def set_live_overlays(channel_id: str, items: list) -> None:
+    """Apply a new overlay list to a running channel, and keep it for its next restart."""
+    pinfo = _live_channels[channel_id]
+    pinfo["overlays"].update(items)
+    pinfo["channel_config"]["overlays"] = items
+
+
+def live_cue(channel_id: str, action: str, duration=None) -> dict:
+    """Operator ad break: action 'out' starts one on the next segment (optionally with a
+    duration, after which it ends by itself), 'in' ends the running one on the next segment."""
+    pinfo = _live_channels.get(channel_id)
+    if not pinfo:
+        return {"success": False, "error": "The channel is not running here.", "code": 404}
+    cues = pinfo.get("cues")
+    if cues is None:
+        return {"success": False, "error": "Ad breaks need an HLS output.", "code": 400}
+    try:
+        if action == "out":
+            b = cues.manual_out(duration)
+            msg = f"Ad break starts on the next segment (event {b.event_id})"
+        elif action == "in":
+            b = cues.manual_in()
+            msg = f"Ad break ends on the next segment (event {b.event_id})"
+        else:
+            return {"success": False, "error": "action must be out or in", "code": 400}
+    except RuntimeError as e:
+        return {"success": False, "error": str(e), "code": 409}
+    name = pinfo["channel_config"].get("name", channel_id)
+    logging.info(f"[LIVE:{name}] {msg}")
+    return {"success": True, "message": msg, "event_id": b.event_id}
+
+
+def _variant_summary(v: Optional[dict]) -> Optional[dict]:
+    if not v:
+        return None
+    return {k: v.get(k) for k in ("resolution", "bandwidth", "frame_rate", "codecs")}
+
+
+def get_live_preview(channel_id: str, output: bool = False) -> Optional[dict]:
+    """The latest input thumbnail of a running channel: {'path', 'age'} or None."""
+    pinfo = _live_channels.get(channel_id)
+    path = (pinfo or {}).get("preview_path")
+    if path and output:
+        path = os.path.join(os.path.dirname(path), OUTPUT_PREVIEW_FILE)
+    if not path:
+        return None
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    return {"path": path, "age": max(0.0, time.time() - mtime)}
 
 
 def list_active_live_channels() -> list:

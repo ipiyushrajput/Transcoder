@@ -78,5 +78,12 @@ export function sourceInfoFromProbe(p: ProbeInfo | null | undefined): SourceInfo
   return {
     width: v?.width, height: v?.height, fps, pixFmt: v?.pix_fmt,
     sampleRate: a?.sample_rate ? Number(a.sample_rate) : undefined, channels: a?.channels,
+    duration: p.format?.duration,
   }
+}
+
+/** Height of the smallest rendition with a fixed size (undefined when none has one). */
+export function smallestHeight(variants: { height?: number | null }[]): number | undefined {
+  const h = variants.map((v) => Number(v.height)).filter((n) => n > 0)
+  return h.length ? Math.min(...h) : undefined
 }

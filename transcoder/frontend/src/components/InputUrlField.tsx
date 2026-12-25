@@ -16,6 +16,7 @@ export function InputUrlField({
   error,
   validate,
   onProbe,
+  onTracks,
 }: {
   value: string
   onChange: (value: string) => void
@@ -24,6 +25,8 @@ export function InputUrlField({
   validate: (url: string) => Promise<ValidationResult>
   /** Receives what ffprobe found (null when it changes or fails), for follow-source hints. */
   onProbe?: (probe: ProbeInfo | null) => void
+  /** Subtitle and caption tracks the input lists; null when unknown. */
+  onTracks?: (tracks: ValidationResult['tracks']) => void
 }) {
   const [checking, setChecking] = useState(false)
   const [result, setResult] = useState<ValidationResult | null>(null)
@@ -36,9 +39,11 @@ export function InputUrlField({
       const r = await validate(value.trim())
       setResult(r)
       onProbe?.(r.probe ?? null)
+      onTracks?.(r.tracks ?? null)
     } catch (e) {
       setResult({ valid: false, message: (e as Error).message })
       onProbe?.(null)
+      onTracks?.(null)
     } finally {
       setChecking(false)
     }
@@ -59,6 +64,7 @@ export function InputUrlField({
             onChange(v)
             setResult(null)
             onProbe?.(null)
+            onTracks?.(null)
           }}
         />
         <button

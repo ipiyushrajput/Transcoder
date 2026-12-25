@@ -20,6 +20,9 @@
 
 # The login check. Only the visitor's cookies go; the request body never does.
 location = ${TRANSCODER_BASE_PATH}/_auth {
+    # The check carries no body, but nginx applies this limit to it too: without it, overlay
+    # images over the 1 MB default are refused here.
+    client_max_body_size 11m;
     internal;
     proxy_pass http://${TRANSCODER_BACKEND}/api/auth/verify;
     proxy_http_version 1.1;
@@ -95,6 +98,34 @@ location = ${TRANSCODER_BASE_PATH}/api/metrics {
     proxy_pass http://${TRANSCODER_BACKEND}/api/metrics;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
+}
+
+# Overlay image upload: the one request with a large body (10 MB images).
+location = ${TRANSCODER_BASE_PATH}/api/overlays/assets {
+    # deploy/transcoder-http.nginx.conf defines the zone.
+    limit_req zone=transcoder_api burst=40 nodelay;
+    gzip on;
+    gzip_types application/json text/plain;
+    gzip_min_length 1024;
+    auth_request ${TRANSCODER_BASE_PATH}/_auth;
+    auth_request_set $tc_login $upstream_http_x_login_url;
+    auth_request_set $tc_user $upstream_http_x_transcoder_user;
+    error_page 401 = @transcoder_refused;
+    error_page 403 500 = @transcoder_unverifiable;
+    proxy_pass http://${TRANSCODER_BACKEND}/api/overlays/assets;
+    proxy_set_header X-Transcoder-User $tc_user;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix ${TRANSCODER_BASE_PATH};
+
+    client_max_body_size 11m;
+    # Probing an input or reading an HLS master can take a while; the ALB allows 60 s.
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
 }
 
 location ${TRANSCODER_BASE_PATH}/api/ {

@@ -13,6 +13,13 @@ import { api } from '../api/client'
 import type { Job, JobDetail, JobStatus, JobType } from '../api/types'
 import { PageBody, PageHeader } from '../components/layout/PageHeader'
 import { Modal } from '../components/Modal'
+import { LivePreview } from '../components/LivePreview'
+import { LiveAdControls } from '../components/LiveAdControls'
+import { LiveOverlays } from '../components/LiveOverlays'
+import { describeWindow, overlayLabel, overlaysFrom } from '../lib/overlays'
+import { smallestHeight } from '../lib/variant'
+import { subtitlesFrom } from '../lib/subtitles'
+import { describeAdMarkers } from '../lib/adMarkers'
 import {
   Card,
   CopyButton,
@@ -402,6 +409,27 @@ function JobDetailModal({ jobId, onClose }: { jobId: string | null; onClose: () 
   )
 }
 
+const withOverlays = (job: JobDetail) => {
+  const o = job.options as Record<string, unknown> | null | undefined
+  return !!o?.overlays_on_air || overlaysFrom(o?.overlays).length > 0
+}
+
+/** The input thumbnail and, for a channel with overlays, what viewers get. */
+function LivePictures({ job }: { job: JobDetail }) {
+  const both = withOverlays(job)
+  const [view, setView] = useState<'input' | 'output'>(both ? 'output' : 'input')
+  return (
+    <>
+      <div className="mb-1.5 flex max-w-xl items-center justify-between gap-3">
+        <h3 className="text-card text-ink">{both ? 'Preview' : 'Input preview'}</h3>
+        {both && <SegmentedControl ariaLabel="Preview of" value={view} onChange={setView}
+          options={[{ value: 'input', label: 'Input' }, { value: 'output', label: 'Output' }]} />}
+      </div>
+      <div className="max-w-xl"><LivePreview key={view} channelId={job.job_id} view={view} /></div>
+    </>
+  )
+}
+
 function JobDetailBody({ job }: { job: JobDetail }) {
   return (
     <div className="space-y-4">
@@ -410,6 +438,23 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           <p className="label mb-1">Error</p>
           <pre className="evidence max-h-48 overflow-auto whitespace-pre-wrap text-pink-600">{job.error_message.slice(-2000)}</pre>
         </div>
+      )}
+      {job.type === 'LIVE' && job.status === 'RUNNING' && (
+        <section>
+          <LivePictures job={job} />
+        </section>
+      )}
+      {job.type === 'LIVE' && job.status === 'RUNNING' && withOverlays(job) && (
+        <section className="border-t border-surface-line pt-3">
+          <h3 className="mb-1.5 text-card text-ink">Overlays</h3>
+          <LiveOverlays channelId={job.job_id} smallest={smallestHeight(job.variants ?? [])} />
+        </section>
+      )}
+      {job.type === 'LIVE' && job.status === 'RUNNING' && job.output_type === 'HLS' && (
+        <section className="border-t border-surface-line pt-3">
+          <h3 className="mb-1.5 text-card text-ink">Ad breaks</h3>
+          <LiveAdControls channelId={job.job_id} />
+        </section>
       )}
       <Section title="Job">
         <Row label="Type" value={job.type} />
@@ -459,6 +504,28 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           <Row label="Colour tags" value={job.options.color} />
           <Row label="Audio sample rate" value={job.options.audio_sample_rate} />
           <Row label="Audio channels" value={job.options.audio_channels} />
+          {!(job.type === 'LIVE' && job.status === 'RUNNING') && overlaysFrom((job.options as Record<string, unknown>).overlays).length > 0 && (
+            <Row label="Overlays" value={
+              <ul>{overlaysFrom((job.options as Record<string, unknown>).overlays).map((o) => (
+                <li key={o.id}>{overlayLabel(o.type)}: {describeWindow(o, job.type === 'LIVE' ? 'live' : 'vod')}</li>
+              ))}</ul>
+            } />
+          )}
+          {job.type === 'LIVE' && (job.options as Record<string, unknown>).ad_markers != null && (
+            <Row label="Ad markers" value={describeAdMarkers((job.options as Record<string, unknown>).ad_markers)} />
+          )}
+          {job.type === 'LIVE' && subtitlesFrom((job.options as Record<string, unknown>).subtitles).mode !== 'off' && (
+            <Row label="Subtitle track" value={(() => {
+              const s = subtitlesFrom((job.options as Record<string, unknown>).subtitles)
+              return `${s.name ? `${s.name} (${s.language})` : s.language}, ${s.mode === 'input' ? 'from the input' : 'converted from captions'}`
+            })()} />
+          )}
+          {job.type === 'LIVE' && (job.options as Record<string, unknown>).captions != null && (
+            <Row label="Captions" value={(() => {
+              const c = (job.options as Record<string, { mode?: string; channel?: string; language?: string }>).captions
+              return c.mode === 'off' ? 'Removed' : `${c.mode === 'passthrough' ? 'Pass through' : 'Auto'} · ${c.channel ?? 'CC1'} · ${c.language ?? 'en'}`
+            })()} />
+          )}
           {job.type === 'VOD' && (
             <>
               <Row label="Loudness" value={job.options.loudnorm_enabled

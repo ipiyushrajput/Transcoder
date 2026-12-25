@@ -7,7 +7,8 @@ from database import get_db, close_db, Job, JobVariant
 from routes.vod_routes import _variant_row
 from input_validator import validate_input_url, parse_probe_info
 from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
-                             list_active_live_channels, LIVE_OPTION_KEYS)
+                             list_active_live_channels, get_live_preview, live_cue, live_overlays_of,
+                             set_live_overlays, LIVE_OPTION_KEYS)
 import json
 from config import get_settings
 from safety import check_job_urls, check_s3_destination, confine_output_path, ensure_free_space, UnsafeRequest
@@ -108,7 +109,8 @@ def validate_input():
         "valid": result["valid"],
         "message": result["message"],
         "probe": probe_info,
-    }), 200 if result["valid"] else 400
+        "tracks": result.get("tracks"),        # text tracks an HLS master lists
+    }), 200                                    # an unreadable input is an answer, not a bad request
 
 
 def _build_channel_config(data: dict, channel_id: str) -> dict:
@@ -138,6 +140,29 @@ def _build_channel_config(data: dict, channel_id: str) -> dict:
         "variants": data.get("variants", []),
         **{k: data[k] for k in LIVE_OPTION_KEYS if k in data},
     }
+
+
+def _not_over(items: list) -> list:
+    import time
+    import overlays
+    now = time.time()
+    return [it for it in items if not (isinstance(it, dict) and not it.get("all_time")
+                                       and (overlays.epoch(it.get("end")) or now + 1) <= now)]
+
+
+def _overlays_problem(data: dict, running=None) -> str:
+    """Checks data["overlays"] and tidies it in place."""
+    if not isinstance(data.get("overlays_on_air", False), bool):
+        return "overlays_on_air must be true or false"
+    if not data.get("overlays"):
+        return ""
+    import overlay_assets
+    import overlays
+    err = overlays.problem(data["overlays"], "live", running=running)
+    if not err:
+        data["overlays"] = overlays.clean(data["overlays"])
+        err = overlay_assets.missing(data["overlays"])
+    return err or ""
 
 
 def _validate_channel_request(data: dict):
@@ -172,6 +197,30 @@ def _validate_channel_request(data: dict):
     av1_error = validate_av1_variants(data.get("variants", []))
     if av1_error:
         return av1_error, 400
+    import live_cues
+    if (data.get("output_type") or "HLS").upper() != "HLS" and data.get("ad_markers"):
+        data.pop("ad_markers", None)          # an RTMP re-stream is a straight copy
+    ad_error = live_cues.problem(data.get("ad_markers"))
+    if ad_error:
+        return ad_error, 400
+    import live_captions
+    cc_error = live_captions.problem(data.get("captions"))
+    if cc_error:
+        return cc_error, 400
+    if (data.get("output_type") or "HLS").upper() != "HLS":
+        data.pop("subtitles", None)
+    import live_subtitles
+    sub_error = live_subtitles.problem(data.get("subtitles"))
+    if sub_error:
+        return sub_error, 400
+    if (data.get("output_type") or "HLS").upper() != "HLS":
+        data.pop("overlays", None)
+        data.pop("overlays_on_air", None)
+    if data.get("channel_id") and isinstance(data.get("overlays"), list):
+        data["overlays"] = _not_over(data["overlays"])       # an edit: what has aired is done with
+    ov_error = _overlays_problem(data)
+    if ov_error:
+        return ov_error, 400
     url_error = check_job_urls(data)
     if url_error:
         return url_error, 400
@@ -252,6 +301,89 @@ def stop_channel():
         return jsonify({"error": result.get("error", "Failed to stop channel")}), 400
 
     return jsonify({"message": result["message"], "channel_id": channel_id}), 200
+
+
+@live_bp.route("/<channel_id>/preview.jpg", methods=["GET"])
+def channel_preview(channel_id):
+    """The input thumbnail of a running channel. Never cached: the file is rewritten every
+    couple of seconds. X-Preview-Age says how old the frame is (a stalled input stops
+    updating it)."""
+    from flask import send_file
+    info = (get_live_preview(channel_id, output=True) if request.args.get("view") == "output"
+            else get_live_preview(channel_id))
+    if not info:
+        return jsonify({"error": "No preview: the channel is not running here yet."}), 404
+    try:
+        with open(info["path"], "rb") as f:
+            data = f.read(2 * 1024 * 1024)
+    except OSError:
+        return jsonify({"error": "No preview frame yet."}), 404
+    import io
+    resp = send_file(io.BytesIO(data), mimetype="image/jpeg", max_age=0)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Preview-Age"] = f"{info['age']:.1f}"
+    resp.headers["Access-Control-Expose-Headers"] = "X-Preview-Age"
+    return resp
+
+
+@live_bp.route("/<channel_id>/cue", methods=["POST"])
+def channel_cue(channel_id):
+    """Start ({"action": "out", "duration": 60}) or end ({"action": "in"}) an ad break now."""
+    from routes.vod_routes import _is_num
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    action = str(data.get("action") or "").lower()
+    duration = data.get("duration")
+    if duration in ("", 0, "0"):
+        duration = None
+    if duration is not None and (not _is_num(duration) or not 1 <= float(duration) <= 3600):
+        return jsonify({"error": "duration must be 1 to 3600 seconds (or empty to end it by hand)"}), 400
+    result = live_cue(channel_id, action, float(duration) if duration is not None else None)
+    if not result["success"]:
+        return jsonify({"error": result["error"]}), result.get("code", 400)
+    return jsonify({"message": result["message"], "event_id": result["event_id"]}), 200
+
+
+@live_bp.route("/<channel_id>/overlays", methods=["GET"])
+def get_overlays(channel_id):
+    ctl = live_overlays_of(channel_id)
+    if ctl is None:
+        return jsonify({"error": "This channel is not running with overlays."}), 404
+    return jsonify(ctl.status()), 200
+
+
+@live_bp.route("/<channel_id>/overlays", methods=["PUT"])
+def put_overlays(channel_id):
+    """Replace a running channel's overlay list, without restarting it."""
+    ctl = live_overlays_of(channel_id)
+    if ctl is None:
+        return jsonify({"error": "This channel was started without overlays. Edit it and turn on "
+                                 "'Allow overlays while running' (this restarts it once)."}), 409
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("overlays"), list):
+        return jsonify({"error": "overlays must be a list"}), 400
+    import time
+    import overlays
+    now = time.time()
+    items = _not_over(data["overlays"])        # overlays that are over need no more checks
+    body = {"overlays": items}
+    err = _overlays_problem(body, running={it["id"]: it for it in ctl.items()})
+    if err:
+        return jsonify({"error": err, "earliest_start": overlays.iso(now + overlays.LIVE_LEAD_S + 1)}), 400
+    set_live_overlays(channel_id, body["overlays"])
+    db = get_db()
+    if db is not None:
+        try:
+            job = db.query(Job).filter(Job.job_id == channel_id, Job.type == "LIVE").first()
+            if job:
+                job.options_json = json.dumps({**json.loads(job.options_json or "{}"), "overlays": body["overlays"]})
+                db.commit()
+        except Exception as e:
+            db.rollback()
+            logging.error(f"DB save of live overlays failed: {e}")
+        finally:
+            close_db(db)
+    return jsonify(ctl.status()), 200
 
 
 @live_bp.route("/status/<channel_id>", methods=["GET"])

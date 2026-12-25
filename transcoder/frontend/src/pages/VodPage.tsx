@@ -5,6 +5,10 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AdvancedSettings } from '../components/AdvancedSettings'
+import { OverlaysCard } from '../components/OverlaysCard'
+import { outputLength, overlayProblem, overlaysFrom, type Overlay } from '../lib/overlays'
+import { advancedFrom, type AdvancedValues } from '../lib/advanced'
 import { api } from '../api/client'
 import type { EncodeOptions, EsamForm, SourceInfo, Variant, VodExtras, VodInputForm, VodOutputForm } from '../api/types'
 import { EncodingOptions } from '../components/EncodingOptions'
@@ -30,11 +34,11 @@ import {
   VOD_INPUT_TYPES,
   VOD_PRESETS,
 } from '../lib/prefill'
-import { sourceInfoFromProbe } from '../lib/variant'
+import { smallestHeight, sourceInfoFromProbe } from '../lib/variant'
 
 const DEST_LABEL: Record<string, string> = { LOCAL: 'Server directory', S3: 'Amazon S3', MEDIAPACKAGE: 'MediaPackage' }
 
-type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'esam' | 'segment_length', string>>
+type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'esam' | 'segment_length' | 'overlays', string>>
 
 export function VodPage() {
   const [input, setInput] = useState<VodInputForm>(VOD_DEFAULT_INPUT)
@@ -43,6 +47,9 @@ export function VodPage() {
   const [esam, setEsam] = useState<EsamForm>(DEFAULT_ESAM)
   const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
   const [extras, setExtras] = useState<VodExtras>(DEFAULT_VOD_EXTRAS)
+  const [advanced, setAdvanced] = useState<AdvancedValues>({})
+  const [overlays, setOverlays] = useState<Overlay[]>([])
+  const [overlayDraft, setOverlayDraft] = useState(false)
   const [source, setSource] = useState<SourceInfo | null>(null)
   const [errors, setErrors] = useState<Errors>({})
   const [submitError, setSubmitError] = useState('')
@@ -66,14 +73,19 @@ export function VodPage() {
         setOptions(p.options)
         setExtras(p.extras)
         setCloneNote(`Copy of ${p.input.channel_name}`)
-        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.esam, p.options, p.extras])
+        const stored = { ...(job.options ?? {}), ...(job.config ?? {}) } as Record<string, unknown>
+        const adv = advancedFrom(stored.advanced)
+        setAdvanced(adv)
+        const ovs = overlaysFrom(stored.overlays)
+        setOverlays(ovs)
+        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.esam, p.options, p.extras, adv, ovs])
       })
       .catch((e) => setSubmitError((e as Error).message))
       .finally(() => setLoadingClone(false))
   }, [])
 
   // Unsaved input asks before the page is left.
-  const current = JSON.stringify([input, output, variants, esam, options, extras])
+  const current = JSON.stringify([input, output, variants, esam, options, extras, advanced, overlays])
   const baseline = useRef(current)
   const dirty = !saved && current !== baseline.current
   useEffect(() => guardUnsaved(dirty), [dirty])
@@ -85,15 +97,19 @@ export function VodPage() {
     setEsam(DEFAULT_ESAM)
     setOptions(DEFAULT_ENCODE_OPTIONS)
     setExtras(DEFAULT_VOD_EXTRAS)
+    setAdvanced({})
+    setOverlays([])
     setSource(null)
     setErrors({})
     setSubmitError('')
     setCloneNote('')
     baseline.current = JSON.stringify([VOD_DEFAULT_INPUT, VOD_DEFAULT_OUTPUT, [], DEFAULT_ESAM,
-      DEFAULT_ENCODE_OPTIONS, DEFAULT_VOD_EXTRAS])
+      DEFAULT_ENCODE_OPTIONS, DEFAULT_VOD_EXTRAS, {}, []])
     window.history.replaceState(null, '', window.location.pathname)
   }
 
+  // Overlay times are on the output: the clips together, or the whole input.
+  const length = outputLength(source?.duration, input.clips, Number(source?.fps) || 25)
   const validate = (): boolean => {
     const e: Errors = {}
     if (!input.channel_name.trim()) e.channel_name = 'Channel name is required'
@@ -101,6 +117,9 @@ export function VodPage() {
     if (variants.length === 0) e.variants = 'Add at least one rendition'
     if (!(output.segment_length >= 0.5 && output.segment_length <= 60)) e.segment_length = '0.5 to 60 seconds'
     if (esam.esam_enabled && !esam.esam_scc_xml.trim()) e.esam = 'SCC XML is required when ESAM is enabled'
+    const late = overlays.map((o) => overlayProblem(o, overlays, 'vod', length)).find(Boolean)
+    if (overlayDraft) e.overlays = 'Apply or cancel the overlay you are editing'
+    else if (late) e.overlays = `Overlays: ${late}`
     setErrors(e)
     return Object.keys(e).length === 0
   }
@@ -117,6 +136,8 @@ export function VodPage() {
         ...esam,
         ...options,
         ...extras,
+        ...(Object.keys(advanced).length ? { advanced } : {}),
+        ...(overlays.length ? { overlays } : {}),
         variants,
       })
       setSaved(true)
@@ -210,7 +231,14 @@ export function VodPage() {
           </SubSection>
         </CollapsibleCard>
 
-        <CollapsibleCard step={2} title="Output">
+        <OverlaysCard step={2} kind="vod" value={overlays} onChange={setOverlays} length={length} onDraft={setOverlayDraft}
+          smallest={smallestHeight(variants)}
+          onCheckLength={input.input_url.trim() && !input.clips.length ? async () => {
+            const found = await api.validateVodInput(input.input_url.trim()).catch((e) => { setSubmitError((e as Error).message); return null })
+            setSource(sourceInfoFromProbe(found?.probe))
+          } : undefined} />
+
+        <CollapsibleCard step={3} title="Output">
           <FieldGrid cols={2}>
             <div>
               <p className="field-label">Format</p>
@@ -291,7 +319,7 @@ export function VodPage() {
         </CollapsibleCard>
 
         <CollapsibleCard
-          step={3}
+          step={4}
           title="Video & audio"
           status={<span className={variants.length ? 'chip-blue' : 'chip-neutral'}>{variants.length} rendition{variants.length === 1 ? '' : 's'}</span>}
         >
@@ -302,7 +330,7 @@ export function VodPage() {
         </CollapsibleCard>
 
         <CollapsibleCard
-          step={4}
+          step={5}
           title="Ad signaling (ESAM)"
           defaultOpen={esam.esam_enabled}
           status={esam.esam_enabled ? <span className="chip-violet">Enabled</span> : <span className="chip-neutral">Off</span>}
@@ -333,6 +361,8 @@ export function VodPage() {
             </div>
           ) : null}
         </CollapsibleCard>
+
+        <AdvancedSettings kind="vod" step={6} value={advanced} onChange={setAdvanced} />
       </PageBody>
 
     </>

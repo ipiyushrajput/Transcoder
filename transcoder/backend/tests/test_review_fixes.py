@@ -223,11 +223,14 @@ def test_probe_checks_each_redirect_before_following_it(env, monkeypatch):
         def __init__(self, code, loc=None):
             self.status_code, self.headers = code, ({"Location": loc} if loc else {})
 
-    def head(url, **kw):
+        def close(self):
+            pass
+
+    def get(url, **kw):
         asked.append(url)
         assert kw.get("allow_redirects") is False
         return R(302, "http://169.254.169.254/latest/meta-data/")
-    monkeypatch.setattr(requests, "head", head)
+    monkeypatch.setattr(requests, "get", get)
     result = input_validator.validate_input_url("http://cdn.example.com/a.mp4")
     assert result["valid"] is False and "not allowed" in result["message"]
     assert asked == ["http://cdn.example.com/a.mp4"]          # the metadata host was never asked

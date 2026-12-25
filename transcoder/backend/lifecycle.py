@@ -325,11 +325,17 @@ def _active_prefixes() -> set:
     return out
 
 
+def _prune_overlay_cache() -> int:
+    import overlay_assets
+    return overlay_assets.prune_cache()
+
+
 def housekeep(settings, session_factory=None) -> dict:
     """One pass: old logs, expired kept packages, orphan work directories."""
     counts = {}
     for name, step in (("logs", lambda: prune_logs(settings)),
                        ("retained", lambda: prune_retained(settings, session_factory)),
+                       ("overlay cache", _prune_overlay_cache),
                        ("work", lambda: prune_orphan_work(settings, _active_prefixes()))):
         try:
             counts[name] = step()

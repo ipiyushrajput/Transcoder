@@ -438,12 +438,23 @@ def _send_failure_webhook(job: VodJob, error: str, stage: Optional[str]) -> None
 # ----------------------------------------------------------------------------
 # The pipeline
 # ----------------------------------------------------------------------------
+def _overlay_summary(o: dict) -> str:
+    import overlays
+    when = "all the time" if o.get("all_time") else f"{overlays.hms(o['start'])} to {overlays.hms(o['end'])}"
+    return f"{overlays.TYPES[o['type']]['label']} {when}"
+
+
+def advanced_options_resolve(opts: dict) -> dict:
+    import advanced_options
+    return advanced_options.resolve(opts.get("advanced"), "vod")
+
+
 def _job_options(cfg: dict) -> dict:
     o = dict(cfg.get("options") or {})
     # Top-level keys win (the API accepts both shapes).
     for k in ("deinterlace", "aspect_mode", "output_aspect", "color", "audio_sample_rate",
               "audio_channels", "loudnorm_enabled", "loudnorm_i", "loudnorm_lra", "loudnorm_tp",
-              "thumbnails_enabled", "scte35_pid_in_pmt", "scte35_pid"):
+              "thumbnails_enabled", "scte35_pid_in_pmt", "scte35_pid", "advanced", "overlays"):
         if k in cfg:
             o[k] = cfg[k]
     return o
@@ -517,7 +528,12 @@ def _pipeline(job: VodJob, ctx: dict):
         raise JobFailed(str(e), "PROBING")
     # Highest resolution first: the top rung is the reference for subtitles and ad markers.
     rungs.sort(key=lambda r: (int(r["height"]), int(r.get("video_bitrate") or 0)), reverse=True)
+    import advanced_options
+    adv = advanced_options.resolve(opts.get("advanced"), "vod")
+    for r in rungs:
+        r["advanced"] = adv
     audio = media.resolve_audio(opts, probe, variants_in)
+    audio["advanced"] = advanced_options_resolve(opts)
     has_audio = bool(probe.get("has_audio"))
     deint = media.should_deinterlace(opts.get("deinterlace", "auto"), probe)
     aspect_mode = opts.get("aspect_mode") or "pad"
@@ -542,6 +558,19 @@ def _pipeline(job: VodJob, ctx: dict):
     for d in clip_durs[:-1]:
         acc += d
         joins.append(float(acc))
+
+    # Overlays: times are on the output timeline, so they can only be checked now -------
+    burn = None
+    if opts.get("overlays"):
+        import overlay_assets
+        import overlay_graph
+        import overlays
+        err = overlays.problem(opts["overlays"], "vod", total_duration) or overlay_assets.missing(opts["overlays"])
+        if err:
+            raise JobFailed(err, "VALIDATION")
+        burn = overlay_graph.VodOverlays(overlays.clean(opts["overlays"]), rungs, probe, tmp_dir, total_duration,
+                                         full_range=rungs[0].get("color_range") == "pc")
+        job.log(f"Overlays: {', '.join(_overlay_summary(o) for o in opts['overlays'])}")
 
     # ESAM (needed now: cue points force keyframes in the encode) ---------------
     esam_events: list = []
@@ -575,7 +604,7 @@ def _pipeline(job: VodJob, ctx: dict):
     audio_codec = (rungs[0].get("audio_codec") or "aac") if has_audio else None
     per_rung_clips, per_audio_clips = _transcode_clips(
         job, input_url, clips, whole_file, rungs, cfg, deint, aspect_mode, audio,
-        audio_bitrates, audio_codec, loudnorm, force_times, clip_dir, src_fps)
+        audio_bitrates, audio_codec, loudnorm, force_times, clip_dir, src_fps, burn)
 
     # 5. MERGING -----------------------------------------------------------------
     job.set_stage("MERGING")
@@ -925,10 +954,16 @@ def _video_output_args(r: dict, preset: str, kf_expr: str, frames: Optional[int]
     else:
         rc_args, rc_params = _rate_control_args(r)
         gop = r["gop_frames"]
-        base = [f"rc-lookahead={int(r.get('rc_lookahead') or 32)}",
-                f"bframes={int(r.get('bframes') if r.get('bframes') not in (None, '') else 3)}",
-                f"ref={int(r.get('reference_frames') or 4)}", rc_params,
-                f"keyint={gop}", "min-keyint=1", "scenecut=0", "open-gop=0", "repeat-headers=1"]
+        import advanced_options as ao
+        # Job-level advanced settings, with a rendition's own rc_lookahead / bframes on top.
+        adv = dict(r.get("advanced") or ao.resolve({}, "vod"))
+        if r.get("rc_lookahead") not in (None, ""):
+            adv["rc_lookahead"] = int(r["rc_lookahead"])
+        if r.get("bframes") not in (None, ""):
+            adv["bframes"] = int(r["bframes"])
+        x = ao.x26x_params(adv, codec)
+        base = x[:2] + [f"ref={int(r.get('reference_frames') or 4)}", rc_params] + ao.gop_params(adv, gop) \
+            + ["repeat-headers=1"] + x[2:]
         level = r.get("level")
         if level not in (None, "", "auto"):
             base.append(f"level={level}" if codec == "libx264" else f"level-idc={level}")
@@ -956,6 +991,7 @@ def _video_output_args(r: dict, preset: str, kf_expr: str, frames: Optional[int]
                 if prof not in (None, "", "auto"):
                     args += ["-profile:v", str(prof)]
         args += rc_args + ["-a53cc", "0", "-preset", str(r.get("preset") or preset)]
+        args += ao.tune_args(adv)
     threads = int(r.get("threads") or 0)
     if threads > 0:
         args += ["-threads:v", str(threads)]
@@ -984,7 +1020,7 @@ def _rung_cost(r: dict) -> int:
 
 def _video_clip_cmd(job: VodJob, input_url: str, idx: int, clip, whole_file: bool, rungs,
                     cfg, deint: bool, aspect_mode: str, force_times, clip_offset: float,
-                    clip_dir: str, src_fps: Fraction) -> Tuple[List[str], Dict[str, str]]:
+                    clip_dir: str, src_fps: Fraction, burn=None) -> Tuple[List[str], Dict[str, str]]:
     s = get_settings()
     cs, ce = clip
     cut = media.clip_cut_args(cs, ce, src_fps, "video")
@@ -997,8 +1033,13 @@ def _video_clip_cmd(job: VodJob, input_url: str, idx: int, clip, whole_file: boo
     head = f"[0:v]{media.YADIF + ',' if shared_deint else ''}split={n}" + \
         "".join(f"[v{i}]" for i in range(n))
     chains = [head]
+    show = burn.visible(clip_offset, float(ce - cs)) if burn else []
     for i, r in enumerate(rungs):
-        chains.append(f"[v{i}]{media.filter_for_rung(r, aspect_mode)}[vo{i}]")
+        chains.append(f"[v{i}]{media.filter_for_rung(r, aspect_mode)}[{'vr' if show else 'vo'}{i}]")
+    if show:
+        args, index = burn.inputs(show, first_input=1)
+        cmd += args
+        chains += burn.chains(rungs, show, index, clip_offset)
     cmd += ["-filter_complex", ";".join(chains)]
     paths = {}
     clip_dur = float(ce - cs)
@@ -1030,8 +1071,12 @@ def _audio_clip_cmd(input_url: str, idx: int, clip, whole_file: bool, bitrates: 
         out = os.path.join(clip_dir, f"clip_{idx:03d}_audio_{br // 1000}k.mp4")
         paths[br] = out
         cmd += ["-map", "0:a:0", "-vn", "-sn", "-dn"]
-        if loudnorm:
-            cmd += ["-af", loudnorm]
+        import advanced_options as ao
+        af = ao.audio_filters(audio.get("advanced") or {}, loudnorm=bool(loudnorm)) + ([loudnorm] if loudnorm else [])
+        if af:
+            cmd += ["-af", ",".join(af)]
+        if (audio.get("advanced") or {}).get("audio_language"):
+            cmd += ["-metadata:s:a:0", f"language={audio['advanced']['audio_language']}"]
         cmd += ["-c:a", codec or "aac"]
         if audio.get("sample_rate"):
             cmd += ["-ar", str(audio["sample_rate"])]
@@ -1042,7 +1087,7 @@ def _audio_clip_cmd(input_url: str, idx: int, clip, whole_file: bool, bitrates: 
 
 
 def _transcode_clips(job, input_url, clips, whole_file, rungs, cfg, deint, aspect_mode, audio,
-                     audio_bitrates, audio_codec, loudnorm, force_times, clip_dir, src_fps):
+                     audio_bitrates, audio_codec, loudnorm, force_times, clip_dir, src_fps, burn=None):
     """Encode every clip (one video command per clip, all rungs via split; one audio command
     per clip, one output per distinct bitrate) in parallel under the CPU budget: video
     before audio, longest clip first. The first failure stops the rest."""
@@ -1052,12 +1097,15 @@ def _transcode_clips(job, input_url, clips, whole_file, rungs, cfg, deint, aspec
         offsets.append(float(acc))
         acc += ce - cs
     total = float(acc) or 1.0
-    video_cost = budget.clamp(media.ceil_div(sum(_rung_cost(r) for r in rungs), 2))
+    cost = sum(_rung_cost(r) for r in rungs)
+    if burn:
+        cost += math.ceil(len(rungs) * burn.share())
+    video_cost = budget.clamp(media.ceil_div(cost, 2))
     tasks = []
     for idx, clip in enumerate(clips):
         dur = float(clip[1] - clip[0])
         cmd, vpaths = _video_clip_cmd(job, input_url, idx, clip, whole_file, rungs, cfg, deint,
-                                      aspect_mode, force_times, offsets[idx], clip_dir, src_fps)
+                                      aspect_mode, force_times, offsets[idx], clip_dir, src_fps, burn)
         tasks.append(("video", idx, dur, video_cost, cmd, vpaths))
         if audio_bitrates:
             acmd, apaths = _audio_clip_cmd(input_url, idx, clip, whole_file, audio_bitrates,
