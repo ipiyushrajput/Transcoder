@@ -157,7 +157,7 @@ location ${TRANSCODER_BASE_PATH}/api/ {
     proxy_send_timeout 120s;
 }
 
-# The pages (/jobs, /vod, /live): each is a full page load of the app, so every visit is
+# The pages (/vod, /live and their forms): each is a full page load of the app, so every visit is
 # checked here. An unknown path is the app, not a 404. Nested locations inherit the check.
 location ${TRANSCODER_BASE_PATH}/ {
     limit_req zone=transcoder_page burst=60 nodelay;

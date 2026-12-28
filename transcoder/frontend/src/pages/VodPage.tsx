@@ -1,6 +1,6 @@
 /**
  * VOD transcoding job: Input, Output, Video & audio and Ad signaling, under a sticky header
- * whose actions start or reset the job. Starting goes straight to Jobs. Everything is checked
+ * whose actions start or reset the job. Starting goes straight to the VOD jobs. Everything is checked
  * on the server as well; the checks here only save a round trip.
  */
 
@@ -20,7 +20,7 @@ import { InlineAlert, SegmentedControl, Spinner } from '../components/ui'
 import { CheckboxField, FieldGrid, NumberInput, SelectInput, SubSection, TextArea, TextInput, Toggle } from '../components/ui/forms'
 import { IconPlay, IconPlus, IconRefresh, IconTrash } from '../components/ui/icons'
 import { useAllowedDestinations, useKeepDestinationAllowed } from '../lib/destinations'
-import { guardUnsaved, leaveForJobs, readParam } from '../lib/nav'
+import { guardUnsaved, leaveForJobs, pageUrl, readParam } from '../lib/nav'
 import {
   buildVodPrefill,
   DEFAULT_ENCODE_OPTIONS,
@@ -160,7 +160,8 @@ export function VodPage() {
   return (
     <>
       <PageHeader
-        title="VOD transcoding"
+        title="Create VOD job"
+        back={{ href: pageUrl('vod'), label: 'VOD jobs' }}
         actions={
           <>
             <button type="button" className="btn-ghost" onClick={reset} disabled={submitting}>

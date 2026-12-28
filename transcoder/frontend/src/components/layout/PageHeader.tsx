@@ -15,31 +15,25 @@ export function PageHeader({
   subtitle,
   status,
   actions,
-  onBack,
-  backLabel,
+  back,
 }: {
   title: ReactNode
   subtitle?: ReactNode
   status?: ReactNode
   actions?: ReactNode
-  onBack?: () => void
-  backLabel?: string
+  /** The page this one was opened from. */
+  back?: { href: string; label: string }
 }) {
   return (
     <header className="sticky top-0 z-20 border-b border-surface-line bg-surface">
       <div className="relative flex flex-wrap items-center gap-x-4 gap-y-2 py-3.5 pl-4 pr-16 sm:px-6 sm:py-4">
-        {onBack && (
-          <button
-            type="button"
-            onClick={onBack}
-            className="btn-ghost btn-sm shrink-0"
-            aria-label={backLabel ?? 'Go back'}
-          >
-            <IconArrowLeft size={15} />
-            {backLabel ?? 'Back'}
-          </button>
-        )}
         <div className="min-w-0 flex-1 basis-52">
+          {back && (
+            <a href={back.href} className="mb-0.5 inline-flex items-center gap-1 text-small font-semibold text-brand-600 hover:underline">
+              <IconArrowLeft size={13} />
+              {back.label}
+            </a>
+          )}
           <h1 className="truncate text-page text-ink">{title}</h1>
           {subtitle && <p className="mt-0.5 truncate text-small text-ink-muted">{subtitle}</p>}
         </div>

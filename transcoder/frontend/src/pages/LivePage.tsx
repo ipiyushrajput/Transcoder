@@ -1,7 +1,7 @@
 /**
  * Live transcoding channel. Opened as /transcoder/live?edit=<job_id>, the form is bound to
  * that channel: saving updates the same job in place and restarts it, never creating a second
- * job. ?clone=<job_id> seeds a new channel instead. Saving goes straight to Jobs.
+ * job. ?clone=<job_id> seeds a new channel instead. Saving goes straight to the live channels.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -30,7 +30,7 @@ import { shortId } from '../lib/format'
 import { useAllowedDestinations, useKeepDestinationAllowed } from '../lib/destinations'
 import { DefaultChoice, InputList } from '../components/InputList'
 import { allInputs, defaultInput, inputProblem, inputsPayload, NO_MORE_INPUTS, type MoreInputs } from '../lib/inputs'
-import { guardUnsaved, leaveForJobs, readParam } from '../lib/nav'
+import { guardUnsaved, leaveForJobs, pageUrl, readParam } from '../lib/nav'
 import { smallestHeight, sourceInfoFromProbe } from '../lib/variant'
 import {
   buildLivePrefill,
@@ -214,7 +214,8 @@ export function LivePage() {
   return (
     <>
       <PageHeader
-        title={edit ? 'Edit live channel' : 'Live transcoding'}
+        title={edit ? 'Edit live channel' : 'Create live channel'}
+        back={{ href: pageUrl('live'), label: 'Live channels' }}
         subtitle={edit ? <span className="font-mono">{shortId(edit.jobId)}</span> : undefined}
         status={edit ? <span className="chip-violet">Editing</span> : undefined}
         actions={

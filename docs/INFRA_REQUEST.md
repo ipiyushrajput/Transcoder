@@ -68,7 +68,7 @@ the portal's home page. The check uses the visitor's own cookie, so no credentia
 
 | Path | Answered by | What it is |
 |---|---|---|
-| `/transcoder/` and every page under it (`/transcoder/jobs`, `/transcoder/vod`, `/transcoder/live`) | nginx | The web UI (single-page app) |
+| `/transcoder/` and every page under it (`/transcoder/vod`, `/transcoder/vod/new`, `/transcoder/live`, `/transcoder/live/new`) | nginx | The web UI (single-page app) |
 | `/transcoder` | nginx | `301` → `/transcoder/` |
 | `/transcoder/healthz` | nginx | **Load balancer health check** — `200 ok`, no backend or DB involved |
 | `/transcoder/health` | backend `/api/health` | Health of the backend, database, FFmpeg and disk, as JSON |
@@ -219,5 +219,5 @@ plus the values above), runs `deploy/install.sh`, and verifies:
 |---|---|
 | `curl https://<host>/transcoder/healthz` | `ok` |
 | `curl https://<host>/transcoder/health` | `status: ok` — database, FFmpeg, AV1 encoders and disk all ok |
-| `https://<host>/transcoder/jobs` in a browser | The Jobs page |
+| `https://<host>/transcoder/vod` in a browser | The VOD jobs page |
 | Start a short VOD job with S3 output | Playlist and segments under the bucket prefix, playable through CloudFront |

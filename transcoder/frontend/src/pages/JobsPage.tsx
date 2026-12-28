@@ -1,5 +1,5 @@
 /**
- * Jobs: VOD jobs and live channels, each in its own tab, newest first.
+ * The table of the VOD section, or of the Live section: its jobs, newest first.
  *
  * Loaded fresh on every visit (it is its own page), then refreshed hourly or with Refresh.
  * Logs of a running job refresh every 10 s while their dialog is open. Clone and Edit open
@@ -34,7 +34,6 @@ import {
   ProgressBar,
   SegmentedControl,
   Spinner,
-  Tabs,
   cx,
 } from '../components/ui'
 import {
@@ -43,13 +42,14 @@ import {
   IconInfo,
   IconLogs,
   IconPlay,
+  IconPlus,
   IconRefresh,
   IconStop,
   IconTrash,
   IconUpload,
 } from '../components/ui/icons'
 import { formatBitrate, formatDateTime, parseServerTime, secsToHMS, shortId } from '../lib/format'
-import { goTo, jobTypeParam, pageUrl, readParam } from '../lib/nav'
+import { formUrl, goTo, pageUrl, readParam } from '../lib/nav'
 import { buildCopyConfig } from '../lib/prefill'
 import { STATUS_CHIP, STATUSES, stageLabel, statusLabel } from '../lib/status'
 import { describeFps, describeGop, describeResolution } from '../lib/variant'
@@ -60,10 +60,10 @@ const HOUR = 3_600_000
 const isStarting = (job: Job) => job.type === 'LIVE' && job.status === 'PENDING'
 const canStart = (job: Job) => job.type === 'LIVE' && !['RUNNING', 'PENDING'].includes(job.status)
 
-export function JobsPage() {
+export function JobsPage({ type }: { type: JobType }) {
+  const tab = type === 'VOD' ? 'vod' : 'live'
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
-  const [type, setType] = useState<JobType>(() => jobTypeParam(window.location.search))
   const [status, setStatus] = useState<'' | JobStatus>('')
   const [detailId, setDetailId] = useState<string | null>(null)
   const [logsJob, setLogsJob] = useState<Job | null>(null)
@@ -85,20 +85,12 @@ export function JobsPage() {
   const [fresh, setFresh] = useState<string | null>(() => readParam(window.location.search, 'new'))
   useEffect(() => {
     if (!fresh) return
-    window.history.replaceState(null, '', pageUrl('jobs', { type: type.toLowerCase() }))
+    window.history.replaceState(null, '', pageUrl(tab))
     const t = window.setTimeout(() => setFresh(null), 6000)
     return () => window.clearTimeout(t)
   }, [fresh]) // eslint-disable-line react-hooks/exhaustive-deps -- once, for the job that arrived
 
-  // The tab is kept in the address, so a reload or a shared link opens the same one.
-  const openTab = (t: JobType) => {
-    setType(t)
-    setStatus('')
-    setPage(1)
-    window.history.replaceState(null, '', pageUrl('jobs', { type: t.toLowerCase() }))
-  }
-
-  // The tiles and tab counts change when a channel has finished starting.
+  // The tiles change when a channel has finished starting.
   const starting = jobs.data?.jobs.some(isStarting) ?? false
   useEffect(() => {
     if (!starting) void queryClient.invalidateQueries({ queryKey: ['jobs', 'summary'] })
@@ -148,17 +140,13 @@ export function JobsPage() {
     if (!window.confirm(`Delete “${job.name}”? This cannot be undone.`)) return
     void run(job, 'Deleting', () => api.deleteJob(job.job_id))
   }
-  const clone = (job: Job) => goTo(job.type === 'VOD' ? 'vod' : 'live', { clone: job.job_id })
-  const edit = (job: Job) => goTo('live', { edit: job.job_id })
+  const clone = (job: Job) => goTo(formUrl(tab, { clone: job.job_id }))
+  const edit = (job: Job) => goTo(formUrl('live', { edit: job.job_id }))
 
   const total = jobs.data?.total ?? 0
   const pages = Math.max(1, Math.ceil(total / PER_PAGE))
   const running = summary.data
-  const counts = summary.data?.by_type
-  const tabLabel = (t: JobType, text: string) => {
-    const n = counts && Object.values(counts[t] ?? {}).reduce((a, b) => a + b, 0)
-    return n === undefined ? text : `${text} (${n})`
-  }
+  const count = (s: JobStatus) => (running ? running.by_type[type]?.[s] ?? 0 : '')
 
   const pagination = total > PER_PAGE && (
     <Pagination
@@ -174,32 +162,41 @@ export function JobsPage() {
   return (
     <>
       <PageHeader
-        title="Jobs"
+        title={type === 'VOD' ? 'VOD jobs' : 'Live channels'}
         actions={
-          <button type="button" className="btn-ghost" onClick={refresh} disabled={jobs.isFetching}>
-            {jobs.isFetching ? <Spinner size={14} label="Refreshing" /> : <IconRefresh size={15} />}
-            Refresh
-          </button>
+          <>
+            <button type="button" className="btn-ghost" onClick={refresh} disabled={jobs.isFetching}>
+              {jobs.isFetching ? <Spinner size={14} label="Refreshing" /> : <IconRefresh size={15} />}
+              Refresh
+            </button>
+            <a href={formUrl(tab)} className="btn-primary">
+              <IconPlus size={15} />
+              {type === 'VOD' ? 'Create Job' : 'Create Channel'}
+            </a>
+          </>
         }
       />
       <PageBody>
         <MetricRow>
-          <MetricTile label="VOD encoding" tone="blue" value={running?.vod_running ?? ''}
-            note={health.data
-              ? `of ${health.data.limits.max_vod_jobs} allowed${running?.vod_queued ? ` · ${running.vod_queued} queued` : ''}`
-              : undefined} />
-          <MetricTile label="Live on air" tone="clean" value={running?.live_running ?? ''}
-            note={health.data ? `of ${health.data.limits.max_live_channels} allowed` : undefined} />
-          <MetricTile label="Completed" note={type === 'LIVE' ? 'Live' : 'VOD'} value={counts ? counts[type].COMPLETED ?? 0 : ''} />
-          <MetricTile label="Failed" note={type === 'LIVE' ? 'Live' : 'VOD'}
-            tone={(counts?.[type].FAILED ?? 0) > 0 ? 'pink' : 'default'} value={counts ? counts[type].FAILED ?? 0 : ''} />
+          {type === 'VOD' ? (
+            <>
+              <MetricTile label="Encoding" tone="blue" value={running?.vod_running ?? ''}
+                note={health.data && `of ${health.data.limits.max_vod_jobs} allowed`} />
+              <MetricTile label="Queued" value={running?.vod_queued ?? ''} note="waiting" />
+              <MetricTile label="Completed" value={count('COMPLETED')} />
+            </>
+          ) : (
+            <>
+              <MetricTile label="Starting" tone="blue" value={count('PENDING')} />
+              <MetricTile label="On air" tone="clean" value={running?.live_running ?? ''}
+                note={health.data && `of ${health.data.limits.max_live_channels} allowed`} />
+              <MetricTile label="Stopped" value={count('STOPPED')} />
+            </>
+          )}
+          <MetricTile label="Failed" tone={Number(count('FAILED')) > 0 ? 'pink' : 'default'} value={count('FAILED')} />
         </MetricRow>
 
         <Card>
-          <div className="px-5 pt-2">
-            <Tabs value={type} onChange={openTab}
-              tabs={[{ id: 'VOD', label: tabLabel('VOD', 'VOD') }, { id: 'LIVE', label: tabLabel('LIVE', 'Live') }]} />
-          </div>
           <div className="px-5 py-4">
             <div>
               <p className="field-label">Status</p>

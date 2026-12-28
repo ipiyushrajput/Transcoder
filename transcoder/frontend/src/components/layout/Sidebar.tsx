@@ -7,12 +7,11 @@
 import { useEffect, useState } from 'react'
 import { pageUrl, type TabId } from '../../lib/nav'
 import { cx } from '../ui'
-import { BrandMark, IconCollapse, IconExpand, IconJobs, IconLive, IconVod } from '../ui/icons'
+import { BrandMark, IconCollapse, IconExpand, IconLive, IconVod } from '../ui/icons'
 
 export type { TabId }
 
 export const NAV: { id: TabId; label: string; Icon: (p: { size?: number }) => JSX.Element }[] = [
-  { id: 'jobs', label: 'Jobs', Icon: IconJobs },
   { id: 'vod', label: 'VOD', Icon: IconVod },
   { id: 'live', label: 'Live', Icon: IconLive },
 ]

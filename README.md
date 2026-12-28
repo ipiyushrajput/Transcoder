@@ -211,9 +211,10 @@ JetBrains Mono only for machine values (URLs, ids, timestamps, logs).
 | `pages/JobsPage.tsx` | Metric tiles, filters, table (VOD progress bar; live **In progress** + uptime), Details (Copy config), Logs (10 s refresh while running), Clone, Edit, Stop, Delete |
 | `components/VariantLadder.tsx` | Rendition ladder shared by VOD and Live; AV1 library/speed/container, only the libraries this server's FFmpeg has |
 
-Routes are `/transcoder/vod`, `/transcoder/live` and `/transcoder/jobs`. Pages stay mounted (a
-half-filled form survives a look at Jobs); server data is refetched whenever a page is
-navigated to and on window focus, and the Jobs list refreshes hourly or on demand.
+Routes are `/transcoder/vod` and `/transcoder/live` (the tables) and `/transcoder/vod/new` and
+`/transcoder/live/new` (the forms, also with `?clone=<id>` or `?edit=<id>`). Every move is a page
+load with fresh data; a form with unsaved input asks first. The tables refresh hourly or on
+demand. Old `/transcoder/jobs` links lead to the right table.
 
 Screenshots: [`docs/screenshots/`](docs/screenshots/).
 
@@ -830,7 +831,7 @@ UI renders **Running** (with uptime, and a LOOP chip when looping is active)
 instead of a progress bar. PENDING, STOPPED, FAILED and COMPLETED render as
 normal; a finished live channel shows "On air for" rather than a transcode
 duration. VOD jobs show **In progress** and keep their percentage progress bar.
-The Jobs page lists VOD jobs and live channels in separate tabs (`/jobs?type=vod|live`).
+VOD jobs and live channels have a table each (`/vod`, `/live`).
 
 ### Editing a Live channel
 
