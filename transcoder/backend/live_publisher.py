@@ -205,6 +205,66 @@ def is_master(text: str) -> bool:
     return "#EXT-X-STREAM-INF" in (text or "")
 
 
+DISCONTINUITY = "#EXT-X-DISCONTINUITY"
+_NUMBER = re.compile(r"\d+(\.\w+)$")
+
+
+class _Joined:
+    """One rendition's playlist over several runs."""
+
+    def __init__(self, header: List[str], segments: List[Segment]):
+        self.entries = list(segments)
+        self.next_seq = segments[-1].seq + 1 if segments else 1
+        self.target = _target(header)
+        self.gone: deque = deque()                # uris that left the window
+        self.joins_gone = 0                       # EXT-X-DISCONTINUITY-SEQUENCE
+        old_map = next((ln for ln in header if ln.startswith("#EXT-X-MAP")), None)
+        self.maps = {s.uri: old_map for s in segments if old_map}
+        self.new_run(0)
+
+    def new_run(self, skip: int) -> None:
+        self.taken, self.skip, self.begun, self.waiting, self.map = set(), skip, False, None, None
+
+    def add(self, entry: Segment, own_uri: str) -> None:
+        self.entries.append(entry)
+        self.taken.add(own_uri)
+        if self.map:
+            self.maps[entry.uri] = self.map
+        self.next_seq, self.begun, self.waiting = entry.seq + 1, True, None
+
+    def trim(self, window: int, grace: int) -> List[str]:
+        """Drop what left the window; returns the files that can go."""
+        while len(self.entries) > window:
+            old = self.entries.pop(0)
+            self.joins_gone += DISCONTINUITY in old.pre
+            self.maps.pop(old.uri, None)
+            self.gone.append(old.uri)
+        return [self.gone.popleft() for _ in range(len(self.gone) - grace)]
+
+    def header(self, own: List[str]) -> List[str]:
+        """The new run's header, for the whole playlist."""
+        self.target = max(self.target, _target(own))
+        out = []
+        for ln in own:
+            if ln.startswith("#EXT-X-TARGETDURATION"):
+                ln = f"#EXT-X-TARGETDURATION:{self.target}"
+            elif ln.startswith("#EXT-X-MEDIA-SEQUENCE"):
+                out.append(f"#EXT-X-MEDIA-SEQUENCE:{self.entries[0].seq}")
+                ln = f"#EXT-X-DISCONTINUITY-SEQUENCE:{self.joins_gone}"
+            elif ln.startswith("#EXT-X-MAP"):
+                continue
+            out.append(ln)
+        first = self.entries[0]
+        if self.maps.get(first.uri) and not any(ln.startswith("#EXT-X-MAP") for ln in first.pre):
+            out.append(self.maps[first.uri])
+        return out
+
+
+def _target(header: List[str]) -> int:
+    ln = next((x for x in header if x.startswith("#EXT-X-TARGETDURATION:")), ":0")
+    return int(float(ln.split(":", 1)[1] or 0))
+
+
 # ------------------------------------------------------------------------ publisher ---
 class LivePublisher:
     """Moves one channel's output from `staging_dir` to `sink`. See the module docstring.
@@ -236,11 +296,19 @@ class LivePublisher:
         self.orphan_age = orphan_age
         self.dropped = 0
         self._last_sweep = 0.0
+        self._pending = self._master_out = False
+        self.window = 6
         self._seen: Dict[str, tuple] = {}            # playlist path -> (mtime_ns, size)
         self._published: Dict[str, Dict[str, dict]] = {}   # variant -> uri -> seg_info
         self._order: Dict[str, deque] = {}           # variant -> published uris, oldest first
         self._maps: Dict[str, tuple] = {}            # init file -> version published
         self._variants_out = False
+        # While True the end FFmpeg writes at the end of a run is not passed on: another run
+        # follows (a loop, or another input), and a player would stop at EXT-X-ENDLIST.
+        self.keep_open = False
+        self._last: Dict[str, tuple] = {}            # variant -> (header, segments) as last sent
+        self._joined: Dict[str, _Joined] = {}        # set by hand_over: one playlist over several runs
+        self.run_id: Optional[int] = None
         self.failed = 0
         self.published_segments = 0
         self._stop = threading.Event()
@@ -259,6 +327,9 @@ class LivePublisher:
             self._thread.join(timeout=15)
         if final_scan:
             try:
+                if self.keep_open:
+                    self.keep_open = False
+                    self._seen.clear()            # the end may have been held back
                 self.scan_once()
             except Exception as e:
                 self.log(f"Publisher final pass failed: {e}")
@@ -286,39 +357,69 @@ class LivePublisher:
             logging.exception(f"Subtitle rendition failed: {e}")
             self._sub_args = None
 
+    # -- another run --
+    def hand_over(self, run_id: int, staging_dir: str, window: int, variants: List[str], skip: int = 0,
+                  joiner=None, prepare=None, segment_hook=None) -> None:
+        """Go on with the output of another FFmpeg run, in the same playlists. The old run has
+        ended: its last segments are sent first. `skip` segments of the new run are left out
+        (they show moments the old one has shown)."""
+        with self._lock:
+            for _ in range(3):
+                self._scan()
+                if not self._pending:
+                    break
+            for variant in variants:
+                header, segments = self._last.get(variant, ([], []))
+                j = self._joined.get(variant)
+                if j is None:
+                    j = self._joined[variant] = _Joined(header, segments)
+                j.new_run(skip)
+            self.window = max(3, window)
+            self.run_id, self.dir = run_id, staging_dir
+            self.joiner, self.prepare, self.segment_hook = joiner, prepare, segment_hook
+            self._seen.clear()
+            self._maps.clear()
+
     # -- one pass --
     def scan_once(self):
         with self._lock:
-            if self.joiner is not None:
-                self.joiner.scan()
-            masters, variants = [], []
-            try:
-                names = sorted(os.listdir(self.dir))
-            except FileNotFoundError:
-                return
-            for name in names:
-                if not name.endswith(".m3u8"):
-                    continue
-                path = os.path.join(self.dir, name)
-                text = _read(path)
-                if text is None:
-                    continue
-                master = name == self.master_name if self.master_name else is_master(text)
-                (masters if master else variants).append((name, path, text))
-            for name, path, text in variants:
-                if self._changed(path) and not self._publish_variant(name, text):
-                    self._seen.pop(path, None)       # something is still pending: retry next pass
-            if self._variants_out:
-                self._subtitles()
-            if self._variants_out and (self.subtitles is None or self.subtitles.out):
-                for name, path, text in masters:
-                    if self._changed(path):
-                        if self.master_filter is not None:
-                            text = self.master_filter(text)
-                        self._send_bytes(name, text.encode("utf-8"))
-            if time.monotonic() - self._last_sweep > 10:
-                self._last_sweep = time.monotonic()
-                self._sweep_orphans(names, variants)
+            self._scan()
+
+    def _scan(self):
+        if self.joiner is not None:
+            self.joiner.scan()
+        masters, variants = [], []
+        try:
+            names = sorted(os.listdir(self.dir))
+        except FileNotFoundError:
+            return
+        for name in names:
+            if not name.endswith(".m3u8"):
+                continue
+            path = os.path.join(self.dir, name)
+            text = _read(path)
+            if text is None:
+                continue
+            master = name == self.master_name if self.master_name else is_master(text)
+            (masters if master else variants).append((name, path, text))
+        self._pending = False
+        publish = self._publish_joined if self._joined else self._publish_variant
+        for name, path, text in variants:
+            if self._changed(path) and not publish(name, text):
+                self._seen.pop(path, None)       # something is still pending: retry next pass
+                self._pending = True
+        if self._variants_out:
+            self._subtitles()
+        if self._variants_out and (self.subtitles is None or self.subtitles.out):
+            for name, path, text in masters:
+                # The renditions are the same whatever the input: one master for all runs.
+                if not (self._joined and self._master_out) and self._changed(path):
+                    if self.master_filter is not None:
+                        text = self.master_filter(text)
+                    self._master_out = self._send_bytes(name, text.encode("utf-8")) or self._master_out
+        if time.monotonic() - self._last_sweep > 10:
+            self._last_sweep = time.monotonic()
+            self._sweep_orphans(names, variants)
 
     def _sweep_orphans(self, names: List[str], variants) -> None:
         """Delete media files no playlist lists any more that were never sent (the window
@@ -356,6 +457,8 @@ class LivePublisher:
         """True when every listed segment is out."""
         variant = name[:-5]
         header, segments, trailer = parse_media_playlist(text)
+        if self.keep_open:
+            trailer = []
         published = self._published.setdefault(variant, {})
         order = self._order.setdefault(variant, deque())
         for line in header:                       # fMP4 init segment(s)
@@ -414,6 +517,7 @@ class LivePublisher:
         sent = self._send_bytes(name, render_playlist(header, ready, trailer if len(ready) == len(segments) else [],
                                                published, self.tagger, variant).encode("utf-8"))
         self._variants_out = self._variants_out or sent
+        self._last[variant] = (header, list(ready))
         if self.subtitles is not None and variant == self.sub_variant:
             self._sub_args = (header, list(ready), trailer if len(ready) == len(segments) else [],
                               {s.uri: published.get(s.uri, {}) for s in ready})
@@ -425,14 +529,96 @@ class LivePublisher:
             self.sink.delete(old)
         return sent and len(ready) == len(segments)
 
-    def _publish_init(self, uri: str):
+    def _publish_joined(self, name: str, text: str) -> bool:
+        """After a hand_over: add this run's new segments to the playlist viewers already have,
+        numbered on, with EXT-X-DISCONTINUITY where the run begins."""
+        variant = name[:-5]
+        header, segments, trailer = parse_media_playlist(text)
+        j = self._joined.get(variant)
+        if j is None:
+            return True                               # not one of the channel's renditions
+        published = self._published.setdefault(variant, {})
+        for line in header:
+            m = _URI_ATTR.search(line) if line.startswith("#EXT-X-MAP") else None
+            if m:
+                stem, ext = os.path.splitext(m.group(1))
+                j.map = line.replace(m.group(1), f"{stem}_r{self.run_id}{ext}")
+                self._publish_init(m.group(1), f"{stem}_r{self.run_id}{ext}")
+        complete = True
+        for seg in segments:
+            if seg.uri in j.taken:
+                continue
+            path = os.path.join(self.dir, seg.uri)
+            if not os.path.isfile(path):
+                complete = False
+                break
+            info = j.waiting
+            if info is None:
+                joined = DISCONTINUITY in seg.pre or not j.begun
+                info = j.waiting = {
+                    "variant": variant, "uri": seg.uri, "path": path, "duration": seg.duration, "seq": j.next_seq,
+                    "pts": ts_pts.first_pts(path), "joined": joined, "run": self.run_id,
+                    "pdt": next((ln.split(":", 1)[1] for ln in seg.pre
+                                 if ln.startswith("#EXT-X-PROGRAM-DATE-TIME:")), None)}
+                skipped = j.skip > 0
+                self._describe(variant, info, tag=not skipped)
+                if skipped:
+                    j.skip -= 1
+                    j.taken.add(seg.uri)
+                    j.waiting = None
+                    os.remove(path)
+                    continue
+            uri = _NUMBER.sub(lambda m: f"{info['seq']:05d}{m.group(1)}", seg.uri)
+            if not self._send_file(uri, path):
+                complete = False
+                break
+            joined = info["joined"]
+            info.pop("path", None)
+            info.pop("scte35", None)
+            pre = [ln for ln in seg.pre if ln != DISCONTINUITY]
+            entry = Segment(uri, seg.duration, ([DISCONTINUITY] + ([j.map] if j.map else []) if joined else []) + pre,
+                            seg.extinf, info["seq"])
+            published[uri] = info
+            j.add(entry, seg.uri)
+            self.published_segments += 1
+            os.remove(path)
+        for old in j.trim(self.window, self.window_grace):
+            published.pop(old, None)
+            self.sink.delete(old)
+        if not j.entries:
+            return complete
+        head = j.header(header)
+        end = trailer if complete and not self.keep_open else []
+        sent = self._send_bytes(name, render_playlist(head, j.entries, end, published, self.tagger, variant).encode("utf-8"))
+        self._variants_out = self._variants_out or sent
+        self._last[variant] = (header, list(j.entries))
+        if self.subtitles is not None and variant == self.sub_variant:
+            self._sub_args = (head, list(j.entries), end, {s.uri: published.get(s.uri, {}) for s in j.entries})
+        return sent and complete
+
+    def _describe(self, variant: str, info: dict, tag: bool = True) -> None:
+        for step, what in ((self.prepare, "Input timing"), (self._tag if tag else None, "Ad marker tagging"),
+                           (self.segment_hook, "Segment hook")):
+            if step is None:
+                continue
+            try:
+                step(info)
+            except Exception as e:
+                self.log(f"{what} failed on {info['uri']}: {e}")
+
+    def _tag(self, info: dict) -> None:
+        info["tags"] = []
+        if self.tagger is not None:
+            info["tags"] = list(self.tagger.tags(info["variant"], info))
+
+    def _publish_init(self, uri: str, name: Optional[str] = None):
         path = os.path.join(self.dir, uri)
         try:
             st = os.stat(path)
         except OSError:
             return
         version = (st.st_mtime_ns, st.st_size)
-        if self._maps.get(uri) != version and self._send_file(uri, path):
+        if self._maps.get(uri) != version and self._send_file(name or uri, path):
             self._maps[uri] = version
 
     # -- transport with retry --

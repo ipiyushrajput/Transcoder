@@ -21,6 +21,7 @@ import type {
   VodFormPayload,
 } from './types'
 
+import type { InputCheck, LiveInput, LiveInputsStatus } from '../lib/inputs'
 import type { LiveOverlay, Overlay, OverlayType } from '../lib/overlays'
 
 const BASE_PATH = import.meta.env.BASE_URL.replace(/\/+$/, '')
@@ -148,6 +149,12 @@ export const api = {
   retryUpload: (jobId: string) => post<{ message: string }>(`/vod/${encodeURIComponent(jobId)}/retry-upload`, {}),
 
   // --- Live ---
+  getLiveInputs: (id: string) => request<LiveInputsStatus>(`/live/${encodeURIComponent(id)}/inputs`),
+  setLiveInputs: (id: string, body: { inputs: LiveInput[]; default_input: string; auto_switch: boolean }) =>
+    request<LiveInputsStatus>(`/live/${encodeURIComponent(id)}/inputs`, { method: 'PUT', body: JSON.stringify(body) }),
+  switchLiveInput: (id: string, body: { input: string } | { cancel: true }) =>
+    post<LiveInputsStatus>(`/live/${encodeURIComponent(id)}/inputs/switch`, body),
+  checkLiveInput: (url: string, type: string) => post<InputCheck>('/live/inputs/check', { url, type }),
   validateLiveInput: (url: string) => post<ValidationResult>('/live/validate-input', { url }),
   startLive: (payload: LiveFormPayload) => post<StartResult>('/live/start', payload),
   /** Updates an EXISTING channel in place (same channel_id) — never creates a duplicate. */

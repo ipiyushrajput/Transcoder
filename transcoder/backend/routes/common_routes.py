@@ -236,6 +236,10 @@ def list_jobs():
                         s = get_live_channel_status(j.job_id)
                         d["loop_active"] = s.get("loop", False)
                         d["restart_count"] = s.get("restart_count", 0)
+                        inputs = s.get("inputs") or {}
+                        if len(inputs.get("items") or []) > 1:
+                            d["input_name"] = next((i["name"] for i in inputs["items"]
+                                                    if i["id"] == inputs["active"]), None)
                     except Exception:
                         pass
             elif j.status in ("RUNNING", "PENDING"):

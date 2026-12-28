@@ -15,7 +15,9 @@ import { PageBody, PageHeader } from '../components/layout/PageHeader'
 import { Modal } from '../components/Modal'
 import { LivePreview } from '../components/LivePreview'
 import { LiveAdControls } from '../components/LiveAdControls'
+import { LiveInputs } from '../components/LiveInputs'
 import { LiveOverlays } from '../components/LiveOverlays'
+import { inputsFrom, type LiveInput } from '../lib/inputs'
 import { describeWindow, overlayLabel, overlaysFrom } from '../lib/overlays'
 import { smallestHeight } from '../lib/variant'
 import { subtitlesFrom } from '../lib/subtitles'
@@ -308,6 +310,7 @@ export function ProgressCell({ job, now = Date.now() }: { job: Job; now?: number
             <LiveChip label="Running" live />
             {job.loop_active && <span className="chip-violet">Loop</span>}
           </div>
+          {job.input_name && <p className="max-w-[180px] truncate text-micro font-semibold text-ink-soft" title={job.input_name}>{job.input_name}</p>}
           {started && <p className="font-mono text-micro text-ink-muted">Uptime {secsToHMS((now - started.getTime()) / 1000)}</p>}
         </div>
       )
@@ -494,6 +497,12 @@ function JobDetailBody({ job }: { job: JobDetail }) {
           <LivePictures job={job} />
         </section>
       )}
+      {job.type === 'LIVE' && job.status === 'RUNNING' && job.output_type === 'HLS' && (
+        <section className="border-t border-surface-line pt-3">
+          <h3 className="mb-1.5 text-card text-ink">Inputs</h3>
+          <LiveInputs channelId={job.job_id} />
+        </section>
+      )}
       {job.type === 'LIVE' && job.status === 'RUNNING' && withOverlays(job) && (
         <section className="border-t border-surface-line pt-3">
           <h3 className="mb-1.5 text-card text-ink">Overlays</h3>
@@ -519,6 +528,13 @@ function JobDetailBody({ job }: { job: JobDetail }) {
       <Section title="Input">
         <Row label="Input type" value={job.input_type} />
         <Row label="Input URL" value={job.input_url} mono />
+        {inputsFrom(job.options) && (
+          <Row label="Inputs" value={
+            <ul>{((job.options as Record<string, unknown>).inputs as LiveInput[]).map((i) => (
+              <li key={i.id}>{i.name} ({i.type}){i.id === (job.options as Record<string, unknown>).default_input ? ', default' : ''}</li>
+            ))}</ul>
+          } />
+        )}
         {job.type === 'LIVE' && <Row label="Loop input" value={job.loop_input ? 'Enabled' : 'Disabled'} />}
         <Row label="Subtitle URL" value={job.subtitle_url} mono />
         <Row label="Subtitle language" value={job.subtitle_url ? job.subtitle_language : null} />

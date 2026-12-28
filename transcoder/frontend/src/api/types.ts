@@ -115,6 +115,8 @@ export interface Job {
   progress_pct?: number | null
   loop_active?: boolean
   restart_count?: number
+  /** The input on air, for a running channel with several. */
+  input_name?: string | null
   /** VOD pipeline stage (QUEUED, TRANSCODING, PACKAGING_HLS, ... DONE). */
   stage?: string | null
   error_stage?: string | null
@@ -254,7 +256,7 @@ export interface LiveOutputForm {
 export type VodFormPayload = { name: string; variants: Variant[] } & VodInputForm & VodOutputForm &
   EsamForm & EncodeOptions & VodExtras
 export type LiveFormPayload = { name: string; variants: Variant[]; ad_markers?: import('../lib/adMarkers').AdMarkers;
-  captions?: import('../lib/captions').CaptionsForm; subtitles?: import('../lib/subtitles').SubtitlesForm; overlays?: import('../lib/overlays').Overlay[]; overlays_on_air?: boolean } &
+  captions?: import('../lib/captions').CaptionsForm; subtitles?: import('../lib/subtitles').SubtitlesForm; inputs?: import('../lib/inputs').LiveInput[]; default_input?: string; auto_switch?: boolean; overlays?: import('../lib/overlays').Overlay[]; overlays_on_air?: boolean } &
   LiveInputForm & LiveOutputForm & EncodeOptions
 
 export interface VodPrefill {
@@ -279,6 +281,7 @@ export interface LivePrefill {
   adMarkers: import('../lib/adMarkers').AdMarkers
   captions: import('../lib/captions').CaptionsForm
   subtitles: import('../lib/subtitles').SubtitlesForm
+  moreInputs: import('../lib/inputs').MoreInputs
 }
 
 /** What Validate found in the input, for "Follow source (…)" hints in the form. */

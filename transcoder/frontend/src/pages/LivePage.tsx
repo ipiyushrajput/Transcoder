@@ -28,6 +28,8 @@ import { CheckboxField, FieldGrid, NumberInput, SelectInput, SubSection, TextInp
 import { IconLive, IconRefresh } from '../components/ui/icons'
 import { shortId } from '../lib/format'
 import { useAllowedDestinations, useKeepDestinationAllowed } from '../lib/destinations'
+import { DefaultChoice, InputList } from '../components/InputList'
+import { allInputs, defaultInput, inputProblem, inputsPayload, NO_MORE_INPUTS, type MoreInputs } from '../lib/inputs'
 import { guardUnsaved, leaveForJobs, readParam } from '../lib/nav'
 import { smallestHeight, sourceInfoFromProbe } from '../lib/variant'
 import {
@@ -43,10 +45,11 @@ import {
 
 const DEST_LABEL: Record<string, string> = { LOCAL: 'Server directory', S3: 'Amazon S3', MEDIAPACKAGE: 'MediaPackage' }
 
-type Errors = Partial<Record<'channel_name' | 'input_url' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers' | 'captions' | 'subtitles' | 'overlays', string>>
+type Errors = Partial<Record<'channel_name' | 'input_url' | 'inputs' | 'variants' | 'rtmp' | 'mediapackage_url' | 'segment_length' | 'ad_markers' | 'captions' | 'subtitles' | 'overlays', string>>
 
 export function LivePage() {
   const [input, setInput] = useState<LiveInputForm>(LIVE_DEFAULT_INPUT)
+  const [moreInputs, setMoreInputs] = useState<MoreInputs>(NO_MORE_INPUTS)
   const [output, setOutput] = useState<LiveOutputForm>(LIVE_DEFAULT_OUTPUT)
   const [variants, setVariants] = useState<Variant[]>([])
   const [options, setOptions] = useState<EncodeOptions>(DEFAULT_ENCODE_OPTIONS)
@@ -68,7 +71,7 @@ export function LivePage() {
   const [loading, setLoading] = useState(false)
   const [saved, setSaved] = useState(false)
 
-  const current = JSON.stringify([input, output, variants, options, adMarkers, captions, subtitles, advanced, overlays, overlaysOnAir])
+  const current = JSON.stringify([input, moreInputs, output, variants, options, adMarkers, captions, subtitles, advanced, overlays, overlaysOnAir])
   const baseline = useRef(current)
   const dirty = !saved && current !== baseline.current
   useEffect(() => guardUnsaved(dirty), [dirty])
@@ -84,6 +87,7 @@ export function LivePage() {
       .then((job) => {
         const p = buildLivePrefill(job, editId ? 'edit' : 'clone')
         setInput(p.input)
+        setMoreInputs(p.moreInputs)
         setOutput(p.output)
         setVariants(p.variants)
         setOptions(p.options)
@@ -98,7 +102,7 @@ export function LivePage() {
         const onAir = !!(job.options as Record<string, unknown> | null)?.overlays_on_air
         setOverlays(ovs)
         setOverlaysOnAir(onAir)
-        baseline.current = JSON.stringify([p.input, p.output, p.variants, p.options, p.adMarkers, p.captions, p.subtitles, adv, ovs, onAir])
+        baseline.current = JSON.stringify([p.input, p.moreInputs, p.output, p.variants, p.options, p.adMarkers, p.captions, p.subtitles, adv, ovs, onAir])
         if (p.mode === 'edit' && p.jobId) {
           setEdit({ jobId: p.jobId, wasRunning: p.wasRunning, passwordSet: p.passwordSet })
         } else {
@@ -112,6 +116,7 @@ export function LivePage() {
 
   const reset = () => {
     setInput(LIVE_DEFAULT_INPUT)
+    setMoreInputs(NO_MORE_INPUTS)
     setOutput(LIVE_DEFAULT_OUTPUT)
     setVariants([])
     setOptions(DEFAULT_ENCODE_OPTIONS)
@@ -127,13 +132,14 @@ export function LivePage() {
     setSubmitError('')
     setEdit(null)
     setCloneNote('')
-    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS, SUBTITLE_DEFAULTS, {}, [], false])
+    baseline.current = JSON.stringify([LIVE_DEFAULT_INPUT, NO_MORE_INPUTS, LIVE_DEFAULT_OUTPUT, [], DEFAULT_ENCODE_OPTIONS, AD_DEFAULTS, CAPTION_DEFAULTS, SUBTITLE_DEFAULTS, {}, [], false])
     window.history.replaceState(null, '', window.location.pathname)
   }
 
   const adProblems = adMarkersProblems(adMarkers)
   const validate = (): boolean => {
     const e: Errors = {}
+    const main = defaultInput(input, moreInputs)
     if (!input.channel_name.trim()) e.channel_name = 'Channel name is required'
     if (!input.input_url.trim()) e.input_url = 'Input URL is required'
     if (variants.length === 0) e.variants = 'Add at least one rendition'
@@ -144,12 +150,18 @@ export function LivePage() {
     if (output.output_type === 'HLS' && adProblems.length) e.ad_markers = adProblems[0]
     const cc = captionsProblem(captions)
     if (cc) e.captions = cc
-    const st = output.output_type === 'HLS' ? subtitlesProblem(subtitles, input.input_url, input.input_type, tracks) : ''
+    const st = output.output_type === 'HLS' ? subtitlesProblem(subtitles, main.url, main.type, moreInputs.items.length ? null : tracks) : ''
     if (st) e.subtitles = st
     if (output.output_type === 'HLS') {
       const late = overlays.map((o) => overlayProblem(o, overlays, 'live', null)).find(Boolean)
       if (overlayDraft) e.overlays = 'Apply or cancel the overlay you are editing'
       else if (late) e.overlays = `Overlays: ${late}`
+    }
+    if (moreInputs.items.length) {
+      const all = allInputs(input, moreInputs)
+      const wrong = all.map((i) => (i.url.trim() || i.id !== moreInputs.firstId ? inputProblem(i, all) : '')).find(Boolean)
+      if (wrong) e.inputs = wrong
+      else if (output.output_type !== 'HLS') e.inputs = 'Several inputs need an HLS output. Remove the others, or choose HLS'
     }
     setErrors(e)
     return Object.keys(e).length === 0
@@ -162,6 +174,7 @@ export function LivePage() {
     const payload = {
       name: input.channel_name.trim() || output.master_filename || 'live-channel',
       ...input,
+      ...inputsPayload(input, moreInputs),
       ...output,
       ...options,
       ...(output.output_type === 'HLS' ? { ad_markers: adMarkers, captions, subtitles, overlays, overlays_on_air: overlaysOnAir || overlays.length > 0 } : {}),
@@ -248,6 +261,14 @@ export function LivePage() {
               onChange={(v) => setInput({ ...input, input_type: v })}
             />
           </FieldGrid>
+          {moreInputs.items.length > 0 && (
+            <div className="flex flex-wrap items-end gap-4">
+              <TextInput className="w-full sm:w-72" label="Input name" value={moreInputs.firstName}
+                onChange={(v) => setMoreInputs({ ...moreInputs, firstName: v })} />
+              <div className="pb-2.5"><DefaultChoice name={moreInputs.firstName} checked={moreInputs.defaultId === moreInputs.firstId}
+                onChange={() => setMoreInputs({ ...moreInputs, defaultId: moreInputs.firstId })} /></div>
+            </div>
+          )}
           <InputUrlField
             value={input.input_url}
             placeholder={INPUT_PLACEHOLDERS[input.input_type]}
@@ -270,6 +291,8 @@ export function LivePage() {
               </InlineAlert>
             )}
           </div>
+          <InputList first={input} value={moreInputs} onChange={setMoreInputs} error={errors.inputs}
+            disabled={isHls ? undefined : 'An RTMP re-stream has one input. Choose HLS output to add more and switch on air.'} />
         </CollapsibleCard>
 
         <OverlaysCard step={2} kind="live" value={overlays} onChange={setOverlays} smallest={smallestHeight(variants)}

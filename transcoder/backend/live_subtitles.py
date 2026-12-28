@@ -222,6 +222,22 @@ class InputSubtitles:
         return self._upto is not None and pts_diff(self._upto, end) >= -PTS_HZ // 2
 
 
+class NoText:
+    """The input on air has no subtitle track: its segments are empty, and never late."""
+
+    def start(self):
+        return self
+
+    def stop(self):
+        pass
+
+    def restart(self):
+        pass
+
+    def ready(self, end: int) -> bool:
+        return True
+
+
 class CaptionText:
     """CEA-608 captions as text. The channel's FFmpeg writes a tiny copy of the input picture
     (with its captions) in two-second pieces; before each subtitle segment the last ~20 s of
@@ -321,8 +337,14 @@ class SubtitleTrack:
         self._out: dict = {}                     # video uri -> vtt name
         self._first_seen: dict = {}
         self._run, self._joined = 0, None
+        self._others = {}                        # publisher run -> (source, store) of another input
+        self._at = None                          # the publisher run the text comes from
         self.late = 0
         self.out = False                         # the playlist exists at the destination
+
+    def other_input(self, run: int, source, store: CueStore) -> None:
+        """From the segments of this publisher run on, the text comes from here."""
+        self._others[run] = (source, store)
 
     def follow(self, header: List[str], ready, trailer: List[str], published: dict, final: bool = False) -> bool:
         """Called after the video playlist is out. True when every listed segment has its text."""
@@ -345,6 +367,10 @@ class SubtitleTrack:
         return done
 
     def _segment(self, seg, info: dict, final: bool) -> bool:
+        run = info.get("run")
+        if run != self._at and run in self._others:
+            self.source, self.store = self._others.pop(run)
+            self._at, self._run = run, 0
         start = info.get("pts")
         if start is None:
             start = self._last if self._last is not None else 0

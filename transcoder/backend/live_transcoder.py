@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from s3_uploader import build_s3_client, effective_s3_location, s3_playback_url
 from live_publisher import LivePublisher, S3Sink, MediaPackageSink, LocalSink
 import live_cues
+import live_inputs
 import scte35
 from config import get_settings
 from av1_utils import is_av1, variants_use_av1, av1_video_args
@@ -125,6 +126,7 @@ def build_live_hls_command(
     pieces: bool = False,
     log_info: bool = False,
     caption_dir: Optional[str] = None,
+    silent_audio: bool = False,
 ) -> List[str]:
     """Build FFmpeg command for live HLS output.
 
@@ -160,6 +162,7 @@ def build_live_hls_command(
 
     `pieces`: a keyframe wherever the source has one, and one small file per keyframe
     (live_pieces.PieceJoiner makes the segments). `log_info`: the log live_timeline reads.
+    `silent_audio`: the input has no sound and the output must have it.
     `caption_dir`: a tiny copy of the input picture with its captions (live_subtitles).
 
     `advanced` (advanced_options.resolve(..., "live")): encoder, audio, packaging and input
@@ -173,7 +176,7 @@ def build_live_hls_command(
     has_audio = True if resolved is None else bool(resolved.get("has_audio"))
     if audio_url:
         has_audio = True
-    audio_in = "1:a" if audio_url else "0:a"
+    audio_in = "1:a" if audio_url or silent_audio else "0:a"
     outs = num + (1 if preview_path else 0)
     split_labels = "".join(f"[v{i}]" for i in range(num)) + ("[vprev]" if preview_path else "")
 
@@ -197,7 +200,7 @@ def build_live_hls_command(
                 # The smallest rendition the thumbnail does not have to enlarge.
                 big = [i for i, v in enumerate(variants) if v["height"] >= preview_height]
                 shown = min(big or range(num), key=lambda i: variants[i]["height"] if big else -variants[i]["height"])
-            filter_parts += overlay_slots.chains(variants, 2 if audio_url else 1, shown)
+            filter_parts += overlay_slots.chains(variants, 2 if audio_url or silent_audio else 1, shown)
             if shown is not None:
                 filter_parts.append(preview_filter("[vfinal]", "[vfinalout]", preview_height, preview_interval))
     else:
@@ -257,6 +260,9 @@ def build_live_hls_command(
         if loop_input:
             cmd.extend(["-stream_loop", "-1"])
         cmd.extend(["-i", audio_url])
+    elif silent_audio:
+        rate = ((resolved or {}).get("audio") or {}).get("sample_rate") or 48000
+        cmd.extend(["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl=stereo"])
     if overlay_slots:
         cmd.extend(overlay_slots.inputs())
     cmd.extend(["-filter_complex", filter_complex])
@@ -355,6 +361,8 @@ def build_live_hls_command(
         for i, v in enumerate(variants)
     )
     cmd.extend(["-var_stream_map", stream_map])
+    if silent_audio:
+        cmd.append("-shortest")            # the silence has no end of its own
     if signal_cc:
         import live_captions
         cmd.extend(["-cc_stream_map", live_captions.cc_stream_map(captions)])
@@ -483,7 +491,8 @@ def preview_output_args(label: str, preview_path: Optional[str]) -> List[str]:
 
 LIVE_OPTION_KEYS = ("deinterlace", "aspect_mode", "output_aspect", "color",
                     "audio_sample_rate", "audio_channels", "ad_markers", "captions", "advanced",
-                    "overlays", "overlays_on_air", "subtitles")
+                    "overlays", "overlays_on_air", "subtitles",
+                    "inputs", "default_input", "active_input", "auto_switch")
 
 
 class InputRun:
@@ -555,23 +564,27 @@ def _carries_ts(url: str, input_type: str) -> bool:
 
 
 def resolve_live_params(cfg: dict, source_url: str, log=logging.info,
-                        audio_url: Optional[str] = None, force_probe: bool = False) -> dict:
+                        audio_url: Optional[str] = None, force_probe: bool = False,
+                        locked: Optional[dict] = None) -> dict:
     """Probe the input and resolve every follow-source value for the live command.
 
     Raises media.ResolveError when a value that must follow the source cannot be read.
-    A probe failure is tolerated when nothing needs it (the old behaviour)."""
+    A probe failure is tolerated when nothing needs it (the old behaviour).
+    `locked` (live_inputs.output_shape): the output is fixed already, whatever this input is."""
     seg = float(cfg.get("segment_length") or 4)
     opts = {k: cfg[k] for k in LIVE_OPTION_KEYS if k in cfg}
     push_input = str(source_url).lower().startswith(("rtmp://", "rtmps://", "srt://", "udp://", "rtsp://"))
     try:
-        if push_input and not _needs_probe(cfg) and not force_probe:
+        if push_input and (locked or not _needs_probe(cfg)) and not force_probe:
             # A live push source may accept a single connection: do not spend it on a probe
             # when every rendition has fixed values.
             raise media.ResolveError("not probed (fixed ladder on a live push input)")
         probe = media.probe_media(source_url)
         log(f"Source: {media.describe_source(probe)}")
     except media.ResolveError as e:
-        if _needs_probe(cfg):
+        if locked and not push_input:
+            raise media.ResolveError(f"The input could not be read ({e})")
+        if _needs_probe(cfg) and not locked:
             raise media.ResolveError(f"The input could not be probed ({e}), and the ladder "
                                      f"follows the source for resolution, frame rate or format.")
         log(f"Input probe failed ({e}); using the ladder's fixed values.")
@@ -590,7 +603,7 @@ def resolve_live_params(cfg: dict, source_url: str, log=logging.info,
         except media.ResolveError as e:
             log(f"Audio rendition probe failed ({e}); using the fixed audio values.")
     variants = [dict(v) for v in cfg.get("variants") or []]
-    rungs = media.resolve_variants(variants, opts, probe, seg)
+    rungs = [dict(r) for r in locked["rungs"]] if locked else media.resolve_variants(variants, opts, probe, seg)
     import live_captions
     cc_cfg = live_captions.normalize(cfg.get("captions"))
     detected = None
@@ -600,7 +613,7 @@ def resolve_live_params(cfg: dict, source_url: str, log=logging.info,
     captions = live_captions.plan(cc_cfg, detected)
     if captions["keep"] and any(is_av1(r.get("video_codec", "")) for r in rungs):
         log("AV1 renditions cannot carry embedded captions; they are dropped on those renditions.")
-    return {"rungs": rungs, "captions": captions, "audio": media.resolve_audio(opts, probe, variants),
+    return {"rungs": rungs, "captions": captions, "audio": dict(locked["audio"]) if locked else media.resolve_audio(opts, probe, variants),
             "deinterlace": media.should_deinterlace(opts.get("deinterlace", "auto"), probe),
             "aspect_mode": opts.get("aspect_mode") or "pad",
             "has_audio": bool(probe.get("has_audio", True)), "probe": probe}
@@ -646,29 +659,34 @@ def cancel_start(event: threading.Event) -> None:
         event.set()
 
 
-def start_live_channel(channel_config: dict, db_update_callback=None,
-                       cancelled: Optional[threading.Event] = None) -> dict:
-    """
-    Start a live transcoding channel. Reading a slow input can take a minute; a set
-    `cancelled` event stops it from launching: {"success": False, "cancelled": True}.
-    channel_config keys:
-        channel_id, name, input_url, input_type,
-        output_type (HLS/RTMP), output_destination (S3/LOCAL/MEDIAPACKAGE),
-        s3_bucket, s3_path, s3_cloudfront_domain, local_path,
-        mediapackage_url, mediapackage_user, mediapackage_password,
-        rtmp_output_url, master_filename, segment_length,
-        hls_list_size, hls_flags, preset, variants
-    """
-    channel_id = channel_config.get("channel_id") or str(uuid.uuid4())
-    name = channel_config.get("name", channel_id)
+class CannotStart(Exception):
+    """A run could not be prepared; the message is for the user."""
+
+
+class LiveRun:
+    """One FFmpeg run of a channel on one input: where it reads, where it writes, its command
+    and what follows the input beside it. A channel starts with one; switching the input makes
+    another (live_switch.py)."""
+    audio_url = slots = build_cmd = pieces_dir = scte35_fifo = sub_track = timeline = caption_dir = None
+    resolved = cmd = cwd = None
+    input_run = joiner = subtitles = store = watcher = inband = None
+    copy_ts = exact = loop_active = passthrough = False
+
+    def log(self, message: str) -> None:
+        logging.info(f"[LIVE:{self.name}] {message}")
+
+    def watchers(self) -> dict:
+        return {"cue_watcher": self.watcher, "inband": self.inband, "overlays": self.slots, "subtitles": self.subtitles}
+
+
+def prepare_run(channel_config: dict, tmp_dir: str, locked: Optional[dict] = None, silent: bool = False) -> LiveRun:
+    """Read the input and work out the run's command. Raises CannotStart.
+
+    `locked` = {"rungs", "audio", "has_audio"} of the channel's first run: another input is
+    fitted to what the output already is. `silent`: the input has no sound, the output does."""
+    run = LiveRun()
+    run.name = name = channel_config.get("name", channel_config.get("channel_id"))
     ffmpeg_path = get_settings().ffmpeg_path
-
-    logging.info(f"[LIVE:{name}] Starting channel {channel_id}")
-
-    work_root = get_settings().work_dir
-    work_root.mkdir(parents=True, exist_ok=True)
-    tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_", dir=str(work_root))
-
     # FFmpeg writes every HLS output into the staging directory; the live publisher sends
     # each segment and playlist on to the destination and deletes it here:
     #   S3           -> the bucket (instance role);
@@ -677,86 +695,81 @@ def start_live_channel(channel_config: dict, db_update_callback=None,
     # So ad markers can be written into the playlists (and SCTE-35 into the segments) on
     # the way out, and only a few seconds of output are ever on this disk.
     dest = channel_config.get("output_destination", "LOCAL").upper()
-    output_dir = os.path.join(tmp_dir, "hls")
+    run.dir = tmp_dir
+    run.output_dir = output_dir = os.path.join(tmp_dir, "hls")
     os.makedirs(output_dir, exist_ok=True)
 
     input_url = channel_config["input_url"]
     input_type = channel_config.get("input_type", "HLS").upper()
-    output_type = channel_config.get("output_type", "HLS").upper()
+    run.output_type = output_type = channel_config.get("output_type", "HLS").upper()
 
     segment_size = int(channel_config.get("segment_length", 4))
-    master_filename = channel_config.get("master_filename", "live")
+    run.master_filename = channel_config.get("master_filename", "live")
     preset = channel_config.get("preset", "ultrafast")
     variants = channel_config.get("variants", [])
 
     if not variants:
-        return {"success": False, "error": "No output variants specified"}
+        raise CannotStart("No output variants specified")
 
     # Resolve an ABR master playlist down to its highest-quality variant so
     # FFmpeg reads one media playlist directly instead of re-fetching the
     # master. Failures here degrade to the original URL (never block a start).
     from safety import check_input_url
-    resolution = resolve_live_input(input_url, input_type,
-                                    guard=lambda u: check_input_url(u, "Variant URL"))
+    run.resolution = resolution = resolve_live_input(input_url, input_type,
+                                                     guard=lambda u: check_input_url(u, "Variant URL"))
     if resolution.get("refused"):
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        return {"success": False, "error": resolution["error"]}
+        raise CannotStart(resolution["error"])
     for warn in resolution.get("warnings", []):
         logging.warning(f"[LIVE:{name}] {warn}")
     if resolution.get("is_master") and resolution.get("selected_variant"):
         sel = resolution["selected_variant"]
-        logging.info(f"[LIVE:{name}] ABR master resolved -> {sel.get('resolution')} "
-                     f"({sel.get('bandwidth')} bps): {resolution['url']}")
-    source_url = resolution.get("url") or input_url
-    audio_url = resolution.get("audio_url")
-    preview_path = os.path.join(tmp_dir, PREVIEW_FILE)
-    slots = build_cmd = pieces_dir = None
+        run.log(f"ABR master resolved -> {sel.get('resolution')} ({sel.get('bandwidth')} bps): {resolution['url']}")
+    run.source_url = source_url = resolution.get("url") or input_url
+    run.input_type = input_type
+    run.audio_url = audio_url = resolution.get("audio_url")
+    run.preview_path = preview_path = os.path.join(tmp_dir, PREVIEW_FILE)
     import advanced_options
-    adv_live = advanced_options.resolve(channel_config.get("advanced"), "live")
-    ad_cfg = live_cues.normalize(channel_config.get("ad_markers"))
-    passthrough = output_type == "HLS" and ad_cfg["input"] == "passthrough"
-    scte35_fifo = None
+    run.adv = adv_live = advanced_options.resolve(channel_config.get("advanced"), "live")
+    run.ad_cfg = ad_cfg = live_cues.normalize(channel_config.get("ad_markers"))
+    run.passthrough = passthrough = output_type == "HLS" and ad_cfg["input"] == "passthrough"
     import live_subtitles
-    sub_cfg = live_subtitles.normalize(channel_config.get("subtitles")) if output_type == "HLS" else \
-        live_subtitles.normalize(None)
-    sub_track = None
+    run.sub_cfg = sub_cfg = live_subtitles.normalize(channel_config.get("subtitles") if output_type == "HLS" else None)
     if sub_cfg["mode"] == "input":
-        sub_track = live_subtitles.pick_track(resolution.get("renditions"), sub_cfg["language"])
-        if sub_track is None:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        run.sub_track = live_subtitles.pick_track(resolution.get("renditions"), sub_cfg["language"])
+        if run.sub_track is None and locked is None:
             if resolution.get("error"):
                 logging.error(f"[LIVE:{name}] {resolution['error']}")
-                return {"success": False, "error": "The input playlist could not be read, so its subtitle track "
-                                                   "was not found. Check that the input is up."}
-            return {"success": False, "error": "The input has no subtitle track. Use the URL of an HLS master "
-                                               "playlist that lists one, or convert its closed captions."}
-        logging.info(f"[LIVE:{name}] Input subtitles: {sub_track.get('name')} ({sub_track.get('language')})")
+                raise CannotStart("The input playlist could not be read, so its subtitle track was not found. "
+                                  "Check that the input is up.")
+            raise CannotStart("The input has no subtitle track. Use the URL of an HLS master "
+                              "playlist that lists one, or convert its closed captions.")
+        if run.sub_track is None:
+            run.log("This input has no subtitle track: subtitles stay empty while it is on air")
+        else:
+            run.log(f"Input subtitles: {run.sub_track.get('name')} ({run.sub_track.get('language')})")
     # An HLS input whose segments must be found again in the output (ad markers, subtitles).
-    timeline = None
-    if output_type == "HLS" and looks_like_hls(source_url, input_type) and (passthrough or sub_track):
-        timeline = InputTimeline(log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
-    caption_dir = None
+    if output_type == "HLS" and looks_like_hls(source_url, input_type) and (passthrough or run.sub_track):
+        run.timeline = InputTimeline(log=run.log)
     if sub_cfg["mode"] == "captions":
-        caption_dir = os.path.join(tmp_dir, "cc")
-        os.makedirs(caption_dir)
+        run.caption_dir = os.path.join(tmp_dir, "cc")
+        os.makedirs(run.caption_dir)
 
     # Looping only applies to a source that actually ends.
-    loop_requested = bool(channel_config.get("loop_input", False))
-    loop_active = should_loop(loop_requested, input_type, resolution.get("finite"))
-    if loop_requested and not loop_active:
-        logging.info(f"[LIVE:{name}] Loop input requested but the source is continuous; "
-                     f"looping not applied.")
-    elif loop_active:
-        logging.info(f"[LIVE:{name}] Loop input enabled — source will restart on end.")
+    run.finite = resolution.get("finite")
+    run.loop_requested = bool(channel_config.get("loop_input", False))
+    run.loop_active = should_loop(run.loop_requested, input_type, resolution.get("finite"))
+    if run.loop_requested and not run.loop_active:
+        run.log("Loop input requested but the source is continuous; looping not applied.")
+    elif run.loop_active:
+        run.log("Loop input enabled — source will restart on end.")
 
     # Build command
     if output_type == "RTMP":
         rtmp_url = channel_config.get("rtmp_output_url", "")
         if not rtmp_url:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return {"success": False, "error": "RTMP output URL required"}
-        ffmpeg_cmd = build_live_rtmp_passthrough_command(
-            source_url, rtmp_url, ffmpeg_path, loop_input=loop_active, preview_path=preview_path)
+            raise CannotStart("RTMP output URL required")
+        run.cmd = build_live_rtmp_passthrough_command(
+            source_url, rtmp_url, ffmpeg_path, loop_input=run.loop_active, preview_path=preview_path)
     else:
         hls_list_size = int(channel_config.get("hls_list_size", 6))
         requested_flags = channel_config.get("hls_flags", "delete_segments+append_list")
@@ -764,69 +777,70 @@ def start_live_channel(channel_config: dict, db_update_callback=None,
         if live_cues.needs_program_date_time(channel_config.get("ad_markers")) and \
                 "program_date_time" not in hls_flags:
             hls_flags += "+program_date_time"          # EXT-X-DATERANGE needs START-DATE
-        if (timeline or caption_dir) and "append_list" not in hls_flags:
+        if (run.timeline or run.caption_dir) and "append_list" not in hls_flags:
             hls_flags += "+append_list"                 # marks where a new FFmpeg run starts
         if dest == "MEDIAPACKAGE":
             try:
                 target = mediapackage_target(channel_config.get("mediapackage_url", ""))
             except ValueError as e:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                return {"success": False, "error": str(e)}
+                raise CannotStart(str(e))
             # The ingest URL names the channel's master playlist (…/channel).
-            master_filename = target["stem"]
+            run.master_filename = target["stem"]
         try:
             with media.probe_limit(LIVE_PROBE_SECONDS):
-                resolved = resolve_live_params(channel_config, source_url,
-                                               log=lambda m: logging.info(f"[LIVE:{name}] {m}"),
-                                               audio_url=audio_url,
-                                               force_probe=passthrough and _carries_ts(source_url, input_type))
+                run.resolved = resolved = resolve_live_params(
+                    channel_config, source_url, log=run.log, audio_url=audio_url,
+                    force_probe=passthrough and _carries_ts(source_url, input_type), locked=locked)
         except (media.ResolveError, ValueError) as e:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return {"success": False, "error": str(e)}
-        logging.info(f"[LIVE:{name}] Resolved rungs: " + ", ".join(
+            raise CannotStart(str(e))
+        silent = silent or bool(locked and locked["has_audio"] and not resolved["has_audio"])
+        if locked:
+            resolved["has_audio"] = locked["has_audio"]
+            if silent:
+                run.log("This input has no sound: silence is sent while it is on air")
+        run.log("Resolved rungs: " + ", ".join(
             f"{r['name']} {r['width']}x{r['height']}@{media.fps_str(r['fps'])} gop={r['gop_frames']} "
             f"{r['pix_fmt']}" for r in resolved["rungs"]))
         if passthrough and resolved["probe"].get("has_scte35") and _carries_ts(source_url, input_type):
-            scte35_fifo = os.path.join(tmp_dir, "scte35.fifo")
-            logging.info(f"[LIVE:{name}] The input carries SCTE-35: in-band markers are passed through")
+            run.scte35_fifo = os.path.join(tmp_dir, "scte35.fifo")
+            run.log("The input carries SCTE-35: in-band markers are passed through")
         # Input timestamps are kept only for a TS feed (one clock, in-band markers). A playlist
         # may join shows with clocks of their own: the timeline follows those instead.
-        copy_ts = passthrough and _carries_ts(source_url, input_type)
-        exact = passthrough and bool(timeline or scte35_fifo) and exact_cuts_possible(resolved, adv_live)
-        if passthrough and not exact:
-            logging.info(f"[LIVE:{name}] Ad markers go to the nearest segment (exact cuts need H.264/HEVC in "
-                         f"MPEG-TS at the source's frame rate)")
-        if exact:
-            pieces_dir = os.path.join(tmp_dir, "pieces")
-            os.makedirs(pieces_dir)
+        run.copy_ts = passthrough and _carries_ts(source_url, input_type)
+        run.exact = passthrough and bool(run.timeline or run.scte35_fifo) and exact_cuts_possible(resolved, adv_live)
+        if passthrough and not run.exact:
+            run.log("Ad markers go to the nearest segment (exact cuts need H.264/HEVC in "
+                    "MPEG-TS at the source's frame rate)")
+        if run.exact:
+            run.pieces_dir = os.path.join(tmp_dir, "pieces")
+            os.makedirs(run.pieces_dir)
         if channel_config.get("overlays") or channel_config.get("overlays_on_air"):
             from live_overlays import LiveOverlays
             try:
-                slots = LiveOverlays(channel_config.get("overlays"), resolved["rungs"], resolved["probe"], tmp_dir,
-                                     start_time=(resolved["probe"].get("start_time") or 0.0) if copy_ts else None,
-                                     log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+                run.slots = LiveOverlays(channel_config.get("overlays"), resolved["rungs"], resolved["probe"], tmp_dir,
+                                         start_time=(resolved["probe"].get("start_time") or 0.0) if run.copy_ts else None,
+                                         log=run.log)
             except Exception as e:
                 logging.exception(f"[LIVE:{name}] Overlays could not be prepared")
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                return {"success": False, "error": f"The overlays could not be prepared: {e}"}
+                raise CannotStart(f"The overlays could not be prepared: {e}")
         # Built again for a loop relaunch: all-time overlays are part of the graph.
-        build_cmd = lambda: build_live_hls_command(  # noqa: E731
-            overlay_slots=slots,
-            output_preview_path=os.path.join(tmp_dir, OUTPUT_PREVIEW_FILE) if slots else None,
-            copy_ts=copy_ts,
-            pieces=bool(pieces_dir),
-            log_info=timeline is not None,
-            caption_dir=caption_dir,
-            scte35_out=scte35_fifo,
+        run.build_cmd = lambda: build_live_hls_command(
+            overlay_slots=run.slots,
+            output_preview_path=os.path.join(tmp_dir, OUTPUT_PREVIEW_FILE) if run.slots else None,
+            copy_ts=run.copy_ts,
+            pieces=bool(run.pieces_dir),
+            log_info=run.timeline is not None,
+            caption_dir=run.caption_dir,
+            scte35_out=run.scte35_fifo,
             captions=resolved.get("captions"),
             advanced=adv_live,
             preview_height=int(adv_live.get("preview_height") or 270),
             input_url=source_url,
-            output_dir=pieces_dir or output_dir,
+            output_dir=run.pieces_dir or output_dir,
             variants=resolved["rungs"],
             resolved=resolved,
             segment_size=segment_size,
-            master_filename=master_filename,
+            master_filename=run.master_filename,
             preset=preset,
             hls_list_size=hls_list_size,
             hls_flags=hls_flags,
@@ -834,76 +848,151 @@ def start_live_channel(channel_config: dict, db_update_callback=None,
             input_type=input_type,
             # With a timeline the supervisor restarts FFmpeg instead: a pass inside FFmpeg
             # would repeat the input's clock unseen.
-            loop_input=loop_active and timeline is None,
+            loop_input=run.loop_active and run.timeline is None,
             audio_url=audio_url,
             preview_path=preview_path,
+            silent_audio=silent,
         )
-        ffmpeg_cmd = build_cmd()
+        run.cmd = run.build_cmd()
+        # For fMP4/AV1 output we use bare filenames, so run ffmpeg with cwd=output
+        # dir (see build_live_hls_command) — this keeps the init segment and media
+        # segments together regardless of OS path separators.
+        if variants_use_av1(variants) or adv_live.get("hls_segment_type") == "fmp4":
+            run.cwd = output_dir
+    run.segment_size = segment_size
+    return run
+
+
+def attach_run(run: LiveRun, channel_config: dict, cues) -> None:
+    """What stands between the run's output and the publisher: exact cuts, clocks, subtitles.
+    `cues`: the channel's cue engine, or its live_cues.RunCues for a run after a switch."""
+    import live_subtitles
+    mode = run.sub_cfg["mode"]
+    if run.timeline is not None or run.caption_dir:
+        run.input_run = InputRun(run.timeline, cues, run.log)
+    if run.pieces_dir:
+        from live_pieces import PieceJoiner
+        run.joiner = PieceJoiner(run.pieces_dir, run.output_dir, run.segment_size,
+                                 int(channel_config.get("hls_list_size", 6)),
+                                 int(run.adv.get("start_number") or 1), breaks=cues.cut_points,
+                                 master_name=f"{run.master_filename}.m3u8",
+                                 on_start=run.input_run.first_output if run.input_run else None)
+    if mode != "off":
+        run.store = live_subtitles.CueStore()
+        if run.sub_track:
+            run.subtitles = live_subtitles.InputSubtitles(run.sub_track["url"], run.timeline, run.store,
+                                                          live_input_cues._http_text, log=run.log)
+        elif run.caption_dir:
+            run.subtitles = live_subtitles.CaptionText(run.caption_dir, run.store, get_settings().ffmpeg_path,
+                                                       run.sub_cfg["channel"], log=run.log)
+        else:
+            run.subtitles = live_subtitles.NoText()
+        if run.input_run:
+            run.input_run.text = run.subtitles
+            run.input_run.store = run.store
+
+
+def segment_hook(run: LiveRun, write_scte):
+    """What the publisher calls with every segment before it is sent."""
+    if not run.slots:
+        return write_scte
+
+    def hook(info):
+        run.slots.segment(info)
+        if write_scte:
+            write_scte(info)
+    return hook
+
+
+def watch_run(run: LiveRun, cues) -> None:
+    """Follow the input beside FFmpeg: its playlist, ad markers and subtitles."""
+    if run.output_type != "HLS" or not (run.passthrough or run.timeline):
+        return
+    try:
+        if looks_like_hls(run.source_url, run.input_type):
+            from safety import check_input_url
+            run.watcher = ManifestCueWatcher(run.source_url, cues if run.passthrough else None, run.ad_cfg["triggers"],
+                                             log=run.log, timeline=run.timeline,
+                                             guard=lambda u: check_input_url(u, "Segment URL"))
+            if run.input_run:
+                run.input_run.watcher = run.watcher
+            run.watcher.start()
+            run.log(f"Following the input playlist{' and its ad markers' if run.passthrough else ''}")
+        if run.sub_track:
+            run.subtitles.start()
+        if run.scte35_fifo:
+            run.inband = InbandCueReader(run.scte35_fifo, cues, run.ad_cfg["triggers"], log=run.log).start()
+    except Exception as e:
+        logging.error(f"[LIVE:{run.name}] Input ad markers could not be read: {e}")
+
+
+def start_live_channel(channel_config: dict, db_update_callback=None,
+                       cancelled: Optional[threading.Event] = None) -> dict:
+    """
+    Start a live transcoding channel. Reading a slow input can take a minute; a set
+    `cancelled` event stops it from launching: {"success": False, "cancelled": True}.
+    channel_config keys:
+        channel_id, name, input_url, input_type,
+        inputs, default_input, active_input, auto_switch (live_inputs.py),
+        output_type (HLS/RTMP), output_destination (S3/LOCAL/MEDIAPACKAGE),
+        s3_bucket, s3_path, s3_cloudfront_domain, local_path,
+        mediapackage_url, mediapackage_user, mediapackage_password,
+        rtmp_output_url, master_filename, segment_length,
+        hls_list_size, hls_flags, preset, variants
+    """
+    channel_id = channel_config.get("channel_id") or str(uuid.uuid4())
+    name = channel_config.get("name", channel_id)
+    logging.info(f"[LIVE:{name}] Starting channel {channel_id}")
+
+    work_root = get_settings().work_dir
+    work_root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix=f"live_{channel_id[:8]}_", dir=str(work_root))
+    active = live_inputs.starting_input(channel_config)
+    try:
+        run = prepare_run(live_inputs.config_for(channel_config, active), tmp_dir)
+    except CannotStart as e:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"success": False, "error": str(e)}
 
     safe_name = _sanitize_filename(name)
     # The id is part of the name: two channels with the same name never share a log.
     log_path = os.path.join(_LOGS_DIR, f"{safe_name}_{channel_id[:8]}_live.log")
     _channel_log_paths[channel_id] = log_path
-    logging.info(f"[LIVE:{name}] FFmpeg cmd: {redact(' '.join(ffmpeg_cmd))}")
+    logging.info(f"[LIVE:{name}] FFmpeg cmd: {redact(' '.join(run.cmd))}")
     logging.info(f"[LIVE:{name}] FFmpeg log: {log_path}")
 
-    publisher = subtitles = run = None
-    s3_client = None
-    cues = None
-    if output_type == "HLS":
+    publisher = s3_client = cues = write_scte = None
+    if run.output_type == "HLS":
+        dest = channel_config.get("output_destination", "LOCAL").upper()
         # Every HLS channel has a cue engine, so an operator can insert a break at any time;
         # with no breaks it adds nothing to the output.
-        cues = live_cues.CueEngine(channel_config.get("ad_markers"),
-                                   log=lambda m: logging.info(f"[LIVE:{name}] {m}"))
+        cues = live_cues.CueEngine(channel_config.get("ad_markers"), log=run.log)
         try:
             sink, where = _build_sink(channel_config, dest, name)
             if isinstance(sink, S3Sink):
                 s3_client = sink.client
             # MediaPackage reads ad markers from SCTE-35 inside the segments; other
             # destinations get it too once ad markers are in use (downstream packagers).
-            hook = None
             if dest == "MEDIAPACKAGE" or live_cues.is_active(channel_config.get("ad_markers")):
-                hook = scte35.InbandWriter()
-            if slots:
-                write_scte = hook
-
-                def hook(info, write=write_scte):
-                    slots.segment(info)
-                    if write:
-                        write(info)
-            cc_plan = (resolved or {}).get("captions") if output_type == "HLS" else None
+                write_scte = scte35.InbandWriter()
+            cc_plan = run.resolved.get("captions")
             import live_master
-            rates = {f"live_{r['name']}.m3u8": float(r["fps"]) for r in resolved["rungs"]}
+            rates = {f"live_{r['name']}.m3u8": float(r["fps"]) for r in run.resolved["rungs"]}
             cc_name = cc_plan.get("name") if cc_plan and cc_plan.get("signal") else None
 
             def master_filter(text):
-                return live_master.complete(text, rates, cc_name, sub_cfg if subtitles else None)
-            log_info = lambda m: logging.info(f"[LIVE:{name}] {m}")  # noqa: E731
-            if timeline is not None or caption_dir:
-                run = InputRun(timeline, cues, log_info)
-            joiner = None
-            if pieces_dir:
-                from live_pieces import PieceJoiner
-                joiner = PieceJoiner(pieces_dir, output_dir, segment_size, hls_list_size,
-                                     int(adv_live.get("start_number") or 1), breaks=cues.cut_points,
-                                     master_name=f"{master_filename}.m3u8", on_start=run.first_output if run else None)
-            publisher = LivePublisher(output_dir, sink, master_name=f"{master_filename}.m3u8", tagger=cues,
-                                      segment_hook=hook, master_filter=master_filter, joiner=joiner,
-                                      prepare=run.first_output if run and not joiner else None,
+                return live_master.complete(text, rates, cc_name, run.sub_cfg if run.subtitles else None)
+            attach_run(run, channel_config, cues)
+            publisher = LivePublisher(run.output_dir, sink, master_name=f"{run.master_filename}.m3u8", tagger=cues,
+                                      segment_hook=segment_hook(run, write_scte), master_filter=master_filter,
+                                      joiner=run.joiner,
+                                      prepare=run.input_run.first_output if run.input_run and not run.joiner else None,
                                       log=lambda m: logging.warning(f"[LIVE:{name}] {m}"))
-            if sub_cfg["mode"] != "off":
-                store = live_subtitles.CueStore()
-                if sub_track:
-                    subtitles = live_subtitles.InputSubtitles(sub_track["url"], timeline, store,
-                                                              live_input_cues._http_text, log=log_info)
-                else:
-                    subtitles = live_subtitles.CaptionText(caption_dir, store, ffmpeg_path, sub_cfg["channel"],
-                                                           log=log_info)
-                run.text = subtitles
-                run.store = store
+            if run.subtitles:
+                import live_subtitles
                 publisher.follow_subtitles(live_subtitles.SubtitleTrack(
-                    sub_cfg, publisher._send_bytes, sink.delete, subtitles, store, log=log_info),
-                    f"live_{resolved['rungs'][0]['name']}")
+                    run.sub_cfg, publisher._send_bytes, sink.delete, run.subtitles, run.store, log=run.log),
+                    f"live_{run.resolved['rungs'][0]['name']}")
             publisher.start()
             logging.info(f"[LIVE:{name}] Publishing to {where} (segments removed here once sent)")
         except Exception as e:
@@ -913,36 +1002,12 @@ def start_live_channel(channel_config: dict, db_update_callback=None,
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": f"The output could not be set up: {e}"}
 
-    watcher = inband = None
-    if output_type == "HLS" and (passthrough or timeline):
-        log_cue = lambda m: logging.info(f"[LIVE:{name}] {m}")  # noqa: E731
-        try:
-            if looks_like_hls(source_url, input_type):
-                from safety import check_input_url
-                watcher = ManifestCueWatcher(source_url, cues if passthrough else None, ad_cfg["triggers"],
-                                             log=log_cue, timeline=timeline,
-                                             guard=lambda u: check_input_url(u, "Segment URL"))
-                if run:
-                    run.watcher = watcher
-                watcher.start()
-                logging.info(f"[LIVE:{name}] Following the input playlist"
-                             f"{' and its ad markers' if passthrough else ''}")
-            if sub_track:
-                subtitles.start()
-            if scte35_fifo:
-                inband = InbandCueReader(scte35_fifo, cues, ad_cfg["triggers"], log=log_cue).start()
-        except Exception as e:
-            logging.error(f"[LIVE:{name}] Input ad markers could not be read: {e}")
+    watch_run(run, cues)
 
-    # For fMP4/AV1 output we use bare filenames, so run ffmpeg with cwd=output
-    # dir (see build_live_hls_command) — this keeps the init segment and media
-    # segments together regardless of OS path separators.
-    ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants)
-                                                      or adv_live.get("hls_segment_type") == "fmp4")) else None
     from logging_setup import rotate_channel_log
+
     def undo():
-        _stop_watchers({"publisher": publisher, "cue_watcher": watcher, "inband": inband, "overlays": slots,
-                        "subtitles": subtitles})
+        _stop_watchers({"publisher": publisher, **run.watchers()})
         shutil.rmtree(tmp_dir, ignore_errors=True)
         _channel_log_paths.pop(channel_id, None)
 
@@ -957,7 +1022,7 @@ def start_live_channel(channel_config: dict, db_update_callback=None,
         # Append mode (O_APPEND): after logrotate's copytruncate FFmpeg writes at the new end
         # of the file instead of its old offset (which left the file full of NUL bytes).
         with open(log_path, "a") as log_f:
-            process = _spawn(ffmpeg_cmd, log_f, ff_cwd, slots, timeline)
+            process = _spawn(run.cmd, log_f, run.cwd, run.slots, run.timeline)
     except Exception as e:
         logging.error(f"[LIVE:{name}] FFmpeg could not start: {e}")
         _launch_lock.release()
@@ -967,37 +1032,26 @@ def start_live_channel(channel_config: dict, db_update_callback=None,
     lock = threading.Lock()
     _live_locks[channel_id] = lock
     _live_channels[channel_id] = {
-        "process": process,
         "tmp_dir": tmp_dir,
-        "output_dir": output_dir,
         "log_path": log_path,
         "channel_config": channel_config,
         "publisher": publisher,
         "cues": cues,
-        "cue_watcher": watcher,
-        "inband": inband,
+        "write_scte": write_scte,
         "s3_client": s3_client,
         "started_at": datetime.utcnow().isoformat(),
         "status": "RUNNING",
-        "master_filename": master_filename,
-        "output_type": output_type,
-        # Loop supervision state (see _monitor_live_channel).
-        "loop": loop_active,
-        "loop_requested": loop_requested,
-        "ffmpeg_cmd": ffmpeg_cmd,
-        "ffmpeg_cwd": ff_cwd,
+        "master_filename": run.master_filename,
+        "output_type": run.output_type,
         "restart_count": 0,
         "manual_stop": False,
-        "source_url": source_url,
-        "audio_url": audio_url,
-        "selected_variant": resolution.get("selected_variant"),
-        "preview_path": preview_path,
-        "overlays": slots,
-        "build_cmd": build_cmd,
-        "subtitles": subtitles,
-        "timeline": timeline,
-        "run": run,
+        "active_input": active["id"],
+        "switch": None,                     # the switch in progress (live_switch.Switch)
+        "locked": live_inputs.output_shape(run.resolved) if run.resolved else None,
+        **run_fields(run, process),
     }
+    if publisher is not None:
+        publisher.keep_open = run.loop_active or live_inputs.auto_switches(channel_config)
     try:
         if db_update_callback:
             db_update_callback(channel_id, "RUNNING", process.pid)      # before a stop can write STOPPED
@@ -1013,6 +1067,27 @@ def start_live_channel(channel_config: dict, db_update_callback=None,
         "status": "RUNNING",
         "playback_url": playback_url,
         "pid": process.pid,
+    }
+
+
+def run_fields(run: LiveRun, process) -> dict:
+    """The part of a channel's state that belongs to the run on air."""
+    return {
+        "process": process,
+        "output_dir": run.output_dir,
+        # Loop supervision state (see _monitor_live_channel).
+        "loop": run.loop_active,
+        "loop_requested": run.loop_requested,
+        "ffmpeg_cmd": run.cmd,
+        "ffmpeg_cwd": run.cwd,
+        "source_url": run.source_url,
+        "audio_url": run.audio_url,
+        "selected_variant": run.resolution.get("selected_variant"),
+        "preview_path": run.preview_path,
+        "build_cmd": run.build_cmd,
+        "timeline": run.timeline,
+        "run": run.input_run,
+        **run.watchers(),
     }
 
 
@@ -1111,8 +1186,13 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
     A run shorter than _MIN_HEALTHY_RUN_SECONDS counts as a failed start rather
     than a completed pass; after _MAX_CONSECUTIVE_FAST_RESTARTS of those in a
     row the channel is marked FAILED instead of spinning.
+
+    The process on air changes when the user switches the input (live_switch.py); with "Switch
+    to the next input" on, this supervisor does so itself when an input fails, ends or stalls.
     """
+    import live_switch
     consecutive_fast = 0
+    failure = None
     # The run this monitor supervises: an Edit replaces it with a new run (and a new monitor)
     # under the same channel id, and this monitor must then leave the new run alone.
     own = _live_channels.get(channel_id)
@@ -1125,8 +1205,18 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
         name = pinfo["channel_config"].get("name", channel_id)
         run_started = time.monotonic()
 
+        stalled = False
         try:
-            process.wait()
+            while True:
+                try:
+                    process.wait(timeout=2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if live_inputs.auto_switches(pinfo["channel_config"]) and not pinfo["switch"] and \
+                            _stalled(pinfo, run_started):
+                        logging.warning(f"[LIVE:{name}] The input has stalled")
+                        stalled = True
+                        live_switch._kill(process)
         except Exception as e:
             logging.error(f"[LIVE:{name}] Wait error: {e}")
             return
@@ -1140,8 +1230,18 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
         if _shutting_down.is_set():
             return  # the service is stopping: the row stays RUNNING and the next process resumes it
 
+        # ---- the user is switching, or has switched, to another input ----
+        switch = pinfo["switch"]
+        if switch and pinfo["process"] is process:
+            switch.done.wait()                       # it may still save the channel
+        if _live_channels.get(channel_id) is not own or pinfo.get("manual_stop"):
+            return
+        if pinfo["process"] is not process:
+            consecutive_fast = 0
+            continue
+
         # ---- loop restart path -------------------------------------------
-        if pinfo.get("loop"):
+        if pinfo.get("loop") and not stalled:
             consecutive_fast = consecutive_fast + 1 if ran_for < _MIN_HEALTHY_RUN_SECONDS else 0
             if consecutive_fast > _MAX_CONSECUTIVE_FAST_RESTARTS:
                 logging.error(
@@ -1158,6 +1258,8 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
                     pinfo = _live_channels.get(channel_id)
                     if not pinfo or pinfo.get("manual_stop"):
                         return
+                    if pinfo["process"] is not process:
+                        continue                     # switched to another input meanwhile
                     pinfo["restart_count"] += 1
                     try:
                         pinfo["process"] = _relaunch_ffmpeg(pinfo, name)
@@ -1169,6 +1271,18 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
                     if db_update_callback:
                         db_update_callback(channel_id, "RUNNING", pinfo["process"].pid)
                 continue  # supervise the new process
+
+        # ---- the next input, when the channel is set to -------------------
+        if live_inputs.auto_switches(pinfo["channel_config"]):
+            if live_switch.next_input(channel_id, pinfo):
+                consecutive_fast = 0
+                continue
+            if pinfo.get("manual_stop") or _shutting_down.is_set():
+                return
+            failure = "The input on air stopped and no other input could take over."
+            last = pinfo.get("switch_error")
+            if last:
+                failure += f" Last tried: {last['message']}"
 
         # ---- terminal path -----------------------------------------------
         break
@@ -1183,13 +1297,13 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
         name = pinfo["channel_config"].get("name", channel_id)
         _stop_watchers(pinfo)
 
-        status = "COMPLETED" if returncode == 0 else "FAILED"
+        status = "COMPLETED" if returncode == 0 and not failure else "FAILED"
         if returncode != 0:
             logging.error(f"[LIVE:{name}] FFmpeg exited with rc={returncode}")
         pinfo["status"] = status
 
         if db_update_callback:
-            db_update_callback(channel_id, status, None)
+            db_update_callback(channel_id, status, None, *([failure] if failure else []))
 
         try:
             shutil.rmtree(pinfo["tmp_dir"], ignore_errors=True)
@@ -1198,6 +1312,19 @@ def _monitor_live_channel(channel_id: str, db_update_callback=None):
 
         _live_channels.pop(channel_id, None)
         _live_locks.pop(channel_id, None)
+
+
+STALL_SECONDS = 30
+
+
+def _stalled(pinfo: dict, run_started: float) -> bool:
+    """No new segment for a while, although FFmpeg is still there: the input sends nothing."""
+    limit = max(STALL_SECONDS, 5 * int(pinfo["channel_config"].get("segment_length") or 4))
+    try:
+        newest = max((e.stat().st_mtime for e in os.scandir(pinfo["output_dir"]) if e.name.endswith(".m3u8")), default=0)
+    except OSError:
+        return False
+    return time.monotonic() - run_started > limit and time.time() - newest > limit
 
 
 _shutting_down = threading.Event()
@@ -1211,6 +1338,8 @@ def shutdown() -> None:
     for pinfo in list(_live_channels.values()):
         proc = pinfo.get("process")
         try:
+            if pinfo.get("switch"):
+                pinfo["switch"].abort()
             if proc and proc.poll() is None:
                 proc.terminate()
         except Exception:
@@ -1226,6 +1355,9 @@ def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:
     lock = _live_locks.get(channel_id)
     if not lock:
         return {"success": False, "error": "Channel not found"}
+    going = _live_channels.get(channel_id)
+    if going and going.get("switch"):
+        going["switch"].abort()                 # the lock below waits for the last step of a switch
 
     with lock:
         pinfo = _live_channels.get(channel_id)
@@ -1240,6 +1372,8 @@ def stop_live_channel(channel_id: str, db_update_callback=None) -> dict:
         # and restarts it.
         pinfo["manual_stop"] = True
         pinfo["loop"] = False
+        if pinfo.get("switch"):
+            pinfo["switch"].abort()
 
         try:
             process.terminate()
@@ -1291,7 +1425,40 @@ def get_live_channel_status(channel_id: str) -> dict:
         "preview": bool(pinfo.get("preview_path")),
         "ad_markers": pinfo["cues"].status() if pinfo.get("cues") else None,
         "overlays": pinfo["overlays"].status() if pinfo.get("overlays") else None,
+        "inputs": live_inputs_status(channel_id),
     }
+
+
+def live_inputs_status(channel_id: str) -> Optional[dict]:
+    """The inputs of a running HLS channel, which one is on air, and a switch in progress."""
+    pinfo = _live_channels.get(channel_id)
+    if not pinfo or pinfo["output_type"] != "HLS":
+        return None
+    cfg, sw = pinfo["channel_config"], pinfo.get("switch")
+    return {"items": live_inputs.inputs_of(cfg), "default_input": live_inputs.default_id(cfg),
+            "auto_switch": bool(cfg.get("auto_switch")), "active": pinfo["active_input"],
+            "switching": {"input": sw.item["id"], "automatic": sw.automatic,
+                          "seconds": round(time.time() - sw.started)} if sw else None,
+            "error": pinfo.get("switch_error"), "max": live_inputs.MAX_INPUTS}
+
+
+def set_live_inputs(channel_id: str, items: list, default: str, auto_switch: bool) -> str:
+    """Change a running channel's list. The input on air, and one being switched to, stay as
+    they are. Returns a problem or ''."""
+    pinfo = _live_channels[channel_id]
+    with _live_locks[channel_id]:
+        cfg = pinfo["channel_config"]
+        for i in {pinfo["active_input"], pinfo["switch"].item["id"] if pinfo["switch"] else None} - {None}:
+            now = live_inputs.find(cfg, i)
+            new = next((x for x in items if x["id"] == i), None)
+            if new is None or any(new[k] != now[k] for k in ("url", "type", "loop")):
+                return f"{now['name']} is on air: switch to another input before you change or remove it."
+        main = next(i for i in items if i["id"] == default)
+        cfg.update(inputs=items, default_input=default, auto_switch=auto_switch, input_url=main["url"],
+                   input_type=main["type"], loop_input=main["loop"])
+        if pinfo["publisher"]:
+            pinfo["publisher"].keep_open = bool(pinfo["loop"]) or live_inputs.auto_switches(cfg)
+    return ""
 
 
 def live_overlays_of(channel_id: str):
@@ -1304,6 +1471,9 @@ def set_live_overlays(channel_id: str, items: list) -> None:
     pinfo = _live_channels[channel_id]
     pinfo["overlays"].update(items)
     pinfo["channel_config"]["overlays"] = items
+    coming = pinfo.get("switch")
+    if coming and coming.slots:
+        coming.slots.update(items)              # the input being switched to has them too
 
 
 def live_cue(channel_id: str, action: str, duration=None) -> dict:

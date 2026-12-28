@@ -7,6 +7,7 @@ stopped channels.
 Runs against an in-memory sqlite DB with the real Flask blueprint; the
 transcoder process layer is stubbed so no FFmpeg is spawned.
 """
+import json
 import os
 import sys
 import time
@@ -429,3 +430,62 @@ def test_probe_limit_is_for_this_thread_and_block_only():
         t.start()
         t.join()
     assert seen == [usual] and media._probe_timeout() == usual
+
+
+# ------------------------------------------------------------------------ several inputs ---
+CAMS = {"inputs": [{"id": "a", "name": "Camera 1", "url": "https://1.1.1.1/a.m3u8", "type": "HLS"},
+                   {"id": "b", "name": "Camera 2", "url": "srt://1.1.1.1:9000", "type": "SRT"}], "default_input": "b"}
+
+
+def _options(client, cid):
+    return json.loads(_status(client, cid).options_json)
+
+
+def test_inputs_are_saved_and_the_default_is_the_jobs_input(app_client):
+    cid = _start_channel(app_client, **CAMS)
+    job = _status(app_client, cid)
+    assert (job.input_url, job.input_type) == ("srt://1.1.1.1:9000", "SRT")
+    assert [i["name"] for i in _options(app_client, cid)["inputs"]] == ["Camera 1", "Camera 2"]
+    r = app_client.post("/api/live/start", json={**BASE_PAYLOAD, "inputs": [dict(CAMS["inputs"][0], name="")]})
+    assert r.status_code == 400 and "name" in r.get_json()["error"]
+
+
+def test_start_uses_the_default_and_a_resume_the_input_that_was_on_air(app_client):
+    import live_inputs
+    import routes.live_routes as lr
+    from lifecycle import _live_config_from_job
+    cid = _start_channel(app_client, **CAMS)
+    lr.save_live_options(cid, {"active_input": "a"})
+    s = app_client.Session()
+    resumed = _live_config_from_job(s.query(Job).first(), s.query(JobVariant).all())
+    s.close()
+    assert live_inputs.starting_input(resumed)["id"] == "a"
+    assert app_client.post(f"/api/live/{cid}/start", json={}).status_code == 200
+    assert live_inputs.starting_input(app_client.started[-1])["id"] == "b"
+    assert "active_input" not in _options(app_client, cid)
+    # An edit that sends one input again leaves a channel like any other.
+    app_client.post("/api/live/update", json={**BASE_PAYLOAD, "channel_id": cid})
+    assert "inputs" not in _options(app_client, cid)
+
+
+def test_inputs_of_a_running_channel(app_client, monkeypatch):
+    import live_transcoder as lt
+    cid = _start_channel(app_client, **CAMS)
+    assert app_client.get(f"/api/live/{cid}/inputs").status_code == 404                # not running here
+    cfg = dict(app_client.started[-1])
+    monkeypatch.setitem(lt._live_channels, cid, {"channel_config": cfg, "output_type": "HLS", "active_input": "b",
+                                                 "switch": None, "publisher": None, "loop": False})
+    monkeypatch.setitem(lt._live_locks, cid, threading.Lock())
+    now = app_client.get(f"/api/live/{cid}/inputs").get_json()
+    assert (now["active"], now["default_input"], now["switching"]) == ("b", "b", None)
+    more = now["items"] + [{"id": "c", "name": "Stadium", "url": "rtmp://1.1.1.1/live/x", "type": "RTMP", "loop": False}]
+    r = app_client.put(f"/api/live/{cid}/inputs", json={"inputs": more, "default_input": "c", "auto_switch": True})
+    assert r.status_code == 200 and r.get_json()["auto_switch"] is True, r.get_json()
+    assert _status(app_client, cid).input_url == "rtmp://1.1.1.1/live/x" and len(_options(app_client, cid)["inputs"]) == 3
+    for changed in ([more[0], more[2]], [more[0], dict(more[1], url="srt://1.1.1.1:1"), more[2]]):
+        r = app_client.put(f"/api/live/{cid}/inputs", json={"inputs": changed})
+        assert r.status_code == 400 and "on air" in r.get_json()["error"]
+    assert app_client.post(f"/api/live/{cid}/inputs/switch", json={"input": "zz"}).status_code == 404
+    assert app_client.post(f"/api/live/{cid}/inputs/switch", json={"cancel": True}).status_code == 409
+    assert app_client.post(f"/api/live/{cid}/inputs/switch", json={"input": "b"}).get_json()["message"].endswith("already on air.")
+    assert app_client.post("/api/live/inputs/check", json={"url": "http://169.254.169.254/x", "type": "HTTP"}).status_code == 400

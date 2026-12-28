@@ -266,7 +266,7 @@ class CueEngine:
                       event_id: Optional[int] = None, scte_b64: Optional[str] = None,
                       source_styles: Optional[List[str]] = None, cue_out_format: Optional[str] = None,
                       cont_duration: Optional[float] = None, asset: Optional[dict] = None,
-                      raw_tags: Optional[dict] = None) -> Optional[Break]:
+                      raw_tags: Optional[dict] = None, run: Optional[int] = None) -> Optional[Break]:
         """A cue read from the input. 'out' opens a break (unless one with the same event id is
         already known), 'in' ends the open input break at `pts`."""
         if self.cfg["input"] != "passthrough":
@@ -280,14 +280,15 @@ class CueEngine:
         keep_source = self.cfg["output_style"] == "source"
         source_styles = [x for x in (source_styles or []) if x in tags_mod.STYLES] or None
         with self._lock:
+            run = run or self._run
             if kind == "out":
                 for b in self.breaks:
                     # The same event id counts while that break runs: some origins use one id for all.
-                    if b.source == "input" and b.run == self._run and ((event_id is not None and b.event_id == event_id and
+                    if b.source == "input" and b.run == run and ((event_id is not None and b.event_id == event_id and
                                                  (b.in_point is None or pts_diff(b.in_point, pts) > 0))
                                                 or abs(pts_diff(b.out_pts, pts)) < PTS_HZ // 2):
                         return None                       # the same cue seen again
-                return self._new_break(source="input", run=self._run, out_pts=pts & PTS_MASK, duration=duration,
+                return self._new_break(source="input", run=run, out_pts=pts & PTS_MASK, duration=duration,
                                        event_id=event_id, scte_out=raw if keep_source else None,
                                        cont_duration=cont_duration,
                                        styles=source_styles if keep_source else None,
@@ -295,7 +296,7 @@ class CueEngine:
                                        raw=raw_tags if keep_source else None,
                                        asset=asset if keep_source and asset else None)
             for b in reversed(self.breaks):
-                if b.source == "input" and b.run == self._run and b.in_pts is None and pts_diff(pts, b.out_pts) >= 0:
+                if b.source == "input" and b.run == run and b.in_pts is None and pts_diff(pts, b.out_pts) >= 0:
                     b.in_pts = pts & PTS_MASK
                     if keep_source and source_styles and raw is None:
                         b.in_styles = [x for x in b.styles if x not in ("oatcls", "scte35", "splicepoint")]
@@ -308,13 +309,16 @@ class CueEngine:
         """A new FFmpeg run starts the output clock again: breaks read from the input for the
         old run mean nothing on it."""
         with self._lock:
+            self._forget_unplaced(self._run)
             self._run += 1
-            self.breaks = [b for b in self.breaks if b.source != "input" or b.placed]
 
-    def cut_points(self) -> List[int]:
+    def _forget_unplaced(self, run: int) -> None:
+        self.breaks = [b for b in self.breaks if b.source != "input" or b.placed or b.run != run]
+
+    def cut_points(self, run: Optional[int] = None) -> List[int]:
         """Output times where breaks read from the input start or end."""
         with self._lock:
-            points = [p for b in self.breaks if b.source == "input" and b.run == self._run for p in (b.out_pts, b.in_point)]
+            points = [p for b in self.breaks if b.source == "input" and b.run == (run or self._run) for p in (b.out_pts, b.in_point)]
         return [p for p in points if p is not None]
 
     def manual_out(self, duration: Optional[float]) -> Break:
@@ -365,10 +369,14 @@ class CueEngine:
     def tags(self, variant: str, info: dict) -> List[str]:
         dur_ticks = round(float(info.get("duration") or 0) * PTS_HZ)
         with self._lock:
-            if info.get("joined"):              # FFmpeg's first segment of a run
+            lines: List[str] = []
+            pdt = info.get("pdt") or _pdt_now()
+            s = info.get("pts")
+            if (info.get("run") or 0) > self._runs.get(variant, 1):
+                lines += self._other_input(variant, info["run"], s or 0, pdt, info)
+            elif info.get("joined"):            # FFmpeg's first segment of a run
                 self._runs[variant] = self._runs.get(variant, 0) + 1
             run = self._runs.get(variant, 1)
-            s = info.get("pts")
             if s is None:                      # not MPEG-TS: build a timeline from durations
                 prev = self._last_start.get(variant)
                 s = 0 if prev is None else (prev + self._dur_cache.get(variant, 0)) & PTS_MASK
@@ -387,8 +395,6 @@ class CueEngine:
                 self.last_end = end
             self._schedule_upto(s)
             half = dur_ticks // 2
-            pdt = info.get("pdt") or _pdt_now()
-            lines: List[str] = []
 
             b = self._active.get(variant)
             if b is not None:
@@ -422,6 +428,27 @@ class CueEngine:
                     break
             self._prune()
             return lines
+
+    def _other_input(self, variant: str, run: int, s: int, pdt: str, info: dict) -> List[str]:
+        """The channel changed to another input, whose clock starts here, at `s`: the break this
+        rendition is in ends, and what is scheduled keeps its distance."""
+        b = self._active.get(variant)
+        lines = self._in(b, variant, s, pdt, info) if b is not None else []
+        if run > self._run:                           # the first rendition to get there
+            self._forget_unplaced(self._run)
+            if self.last_end is not None:
+                shift = pts_diff(s, self.last_end)
+                if self._origin is not None:
+                    self._origin = (self._origin + shift) & PTS_MASK
+                for x in self.breaks:
+                    if x.source != "input" and not x.placed:
+                        x.out_pts = (x.out_pts + shift) & PTS_MASK
+                        x.in_pts = None if x.in_pts is None else (x.in_pts + shift) & PTS_MASK
+            self._run, self.last_end = run, None
+        self._runs[variant] = run
+        self._last_start.pop(variant, None)
+        self._dur_cache.pop(variant, None)
+        return lines
 
     def _out(self, b: Break, variant: str, s: int, pdt: str, info: dict) -> List[str]:
         b.placed[variant] = s
@@ -505,3 +532,25 @@ class CueEngine:
                 "next_scheduled_in_s": None if nxt is None else round(nxt, 1),
                 "breaks_seen": self._next_id - 1,
             }
+
+
+class RunCues:
+    """The cue engine as one run sees it, after the channel changed its input. The next input's
+    markers are read while the present one is still on air: they must not mix."""
+
+    def __init__(self, engine: CueEngine, run: int):
+        self.engine, self.run = engine, run
+
+    def add_input_cue(self, *args, **kw):
+        return self.engine.add_input_cue(*args, run=self.run, **kw)
+
+    def cut_points(self) -> List[int]:
+        return self.engine.cut_points(self.run)
+
+    def input_restarted(self) -> None:
+        self.run += 1
+        self.engine.input_restarted()
+
+    @property
+    def last_end(self):
+        return self.engine.last_end if self.engine._run >= self.run else None

@@ -8,7 +8,7 @@ from routes.vod_routes import _variant_row
 from input_validator import validate_input_url, parse_probe_info
 from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
                              list_active_live_channels, get_live_preview, live_cue, live_overlays_of,
-                             set_live_overlays, cancel_start, LIVE_OPTION_KEYS)
+                             set_live_overlays, live_inputs_status, set_live_inputs, cancel_start, LIVE_OPTION_KEYS)
 import json
 import time
 from config import get_settings
@@ -120,6 +120,11 @@ def _validate_channel_request(data: dict):
     """Returns an (error_message, status) tuple, or (None, None) when valid."""
     from routes.vod_routes import _is_num, validate_common
     from s3_uploader import s3_path_problem
+    if isinstance(data, dict):
+        import live_inputs
+        err = live_inputs.apply(data)            # the default input becomes the request's input
+        if err:
+            return err, 400
     err = validate_common(data) or s3_path_problem(data.get("s3_path") or "")
     if err:
         return err, 400
@@ -375,6 +380,9 @@ def start_existing_channel(channel_id):
             return jsonify({"error": err}), code
         job.status, job.error_message, job.process_pid = "PENDING", None, None
         job.started_at = job.completed_at = None
+        options = json.loads(job.options_json or "{}")
+        if options.pop("active_input", None):         # it starts with the default input
+            job.options_json = json.dumps(options)
         db.commit()
     except Exception as e:
         db.rollback()
@@ -491,19 +499,86 @@ def put_overlays(channel_id):
     if err:
         return jsonify({"error": err, "earliest_start": overlays.iso(now + overlays.LIVE_LEAD_S + 1)}), 400
     set_live_overlays(channel_id, body["overlays"])
-    db = get_db()
-    if db is not None:
-        try:
-            job = db.query(Job).filter(Job.job_id == channel_id, Job.type == "LIVE").first()
-            if job:
-                job.options_json = json.dumps({**json.loads(job.options_json or "{}"), "overlays": body["overlays"]})
-                db.commit()
-        except Exception as e:
-            db.rollback()
-            logging.error(f"DB save of live overlays failed: {e}")
-        finally:
-            close_db(db)
+    save_live_options(channel_id, {"overlays": body["overlays"]})
     return jsonify(ctl.status()), 200
+
+
+def save_live_options(channel_id: str, changes: dict, **columns) -> None:
+    """Keep what was changed on a running channel, for its next start."""
+    db = get_db()
+    if db is None:
+        return
+    try:
+        job = db.query(Job).filter(Job.job_id == channel_id, Job.type == "LIVE").first()
+        if job:
+            job.options_json = json.dumps({**json.loads(job.options_json or "{}"), **changes})
+            for k, v in columns.items():
+                setattr(job, k, v)
+            db.commit()
+    except Exception as e:
+        db.rollback()
+        logging.error(f"DB save of live options failed: {e}")
+    finally:
+        close_db(db)
+
+
+NOT_HERE = "The channel is not running here, or its output cannot switch inputs."
+
+
+@live_bp.route("/<channel_id>/inputs", methods=["GET"])
+def get_inputs(channel_id):
+    status = live_inputs_status(channel_id)
+    return (jsonify(status), 200) if status else (jsonify({"error": NOT_HERE}), 404)
+
+
+@live_bp.route("/<channel_id>/inputs", methods=["PUT"])
+def put_inputs(channel_id):
+    """Replace a running channel's list: {"inputs", "default_input", "auto_switch"}. Nothing
+    on air changes."""
+    import live_inputs
+    if live_inputs_status(channel_id) is None:
+        return jsonify({"error": NOT_HERE}), 404
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get("inputs"):
+        return jsonify({"error": "inputs must be a list with at least one input"}), 400
+    body = {k: data[k] for k in ("inputs", "default_input", "auto_switch") if k in data}
+    err = live_inputs.apply(body)
+    err = err or set_live_inputs(channel_id, body["inputs"], body["default_input"], body.get("auto_switch", False))
+    if err:
+        return jsonify({"error": err}), 400
+    save_live_options(channel_id, {"inputs": body["inputs"], "default_input": body["default_input"],
+                                   "auto_switch": body.get("auto_switch", False)},
+                      input_url=body["input_url"], input_type=body["input_type"], loop_input=body["loop_input"])
+    return jsonify(live_inputs_status(channel_id)), 200
+
+
+@live_bp.route("/<channel_id>/inputs/switch", methods=["POST"])
+def switch_input(channel_id):
+    """{"input": id} brings another input on air; {"cancel": true} gives up a switch."""
+    import live_switch
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    result = live_switch.cancel(channel_id) if data.get("cancel") is True else \
+        live_switch.request(channel_id, str(data.get("input") or ""))
+    if not result["success"]:
+        return jsonify({"error": result["error"]}), result["code"]
+    return jsonify({"message": result["message"], **(live_inputs_status(channel_id) or {})}), 200
+
+
+@live_bp.route("/inputs/check", methods=["POST"])
+def check_input():
+    """{"url", "type"}: connect once, and return what the input is and a picture of it."""
+    import live_inputs
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    item = {"id": "x", "name": "Input", "url": data.get("url"), "type": data.get("type")}
+    err = live_inputs.problem([item])
+    if err:
+        return jsonify({"error": err}), 400
+    result = live_inputs.check(item["url"].strip(), item["type"].upper())
+    if result.pop("busy", False):
+        return jsonify({"error": result["message"]}), 429
+    return jsonify(result), 200
 
 
 @live_bp.route("/status/<channel_id>", methods=["GET"])

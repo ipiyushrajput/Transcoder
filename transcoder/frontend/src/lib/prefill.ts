@@ -5,6 +5,7 @@
 import { adMarkersFrom } from './adMarkers'
 import { captionsFrom } from './captions'
 import { subtitlesFrom } from './subtitles'
+import { inputsFrom, NO_MORE_INPUTS } from './inputs'
 
 import type {
   EncodeOptions,
@@ -370,6 +371,7 @@ export function buildVodPrefill(job: JobDetail): VodPrefill {
  */
 export function buildLivePrefill(job: JobDetail, mode: 'clone' | 'edit' = 'clone'): LivePrefill {
   const d = LIVE_DEFAULT_OUTPUT
+  const several = inputsFrom(job.options)
   return {
     mode,
     jobId: mode === 'edit' ? job.job_id : undefined,
@@ -380,7 +382,9 @@ export function buildLivePrefill(job: JobDetail, mode: 'clone' | 'edit' = 'clone
       input_type: str(job.input_type, 'RTMP').toUpperCase(),
       input_url: str(job.input_url),
       loop_input: !!job.loop_input,
+      ...several?.first,
     },
+    moreInputs: several?.more ?? NO_MORE_INPUTS,
     output: {
       output_type: str(job.output_type, d.output_type).toUpperCase(),
       output_destination: str(job.output_destination, d.output_destination).toUpperCase(),
@@ -431,6 +435,7 @@ export function buildCopyConfig(job: JobDetail): Record<string, unknown> {
   if (job.mediapackage_url) Object.assign(base, { mediapackage_url: job.mediapackage_url, mediapackage_user: job.mediapackage_user })
   if (job.rtmp_output_url) base.rtmp_output_url = job.rtmp_output_url
   if (job.type === 'LIVE') base.loop_input = !!job.loop_input
+  delete base.active_input
   if (job.subtitle_url) Object.assign(base, { subtitle_url: job.subtitle_url, subtitle_language: job.subtitle_language })
   if (job.clips?.length) base.clips = job.clips.map((c) => ({ start_timecode: c.start_timecode, end_timecode: c.end_timecode, clip_order: c.clip_order }))
   if (job.esam_enabled) Object.assign(base, { esam_enabled: true, esam_scc_xml: job.esam_scc_xml, esam_mcc_xml: job.esam_mcc_xml })

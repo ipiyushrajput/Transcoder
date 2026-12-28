@@ -110,6 +110,38 @@ after it (splice time = segment PTS). Other destinations get the same once ad ma
 
 Every variant has `FRAME-RATE` with 3 decimals (`29.970`), as in VOD. FFmpeg does not write it for live, the publisher does.
 
+### Several inputs, switched on air
+
+A channel with an HLS output (S3 or MediaPackage) can have up to 10 named inputs of any type. One is on air.
+
+- **Form:** *Add another input* in the Input card. *Default* is the one the channel starts with.
+- **Job details of a running channel, Inputs:** *Check* (connects once: picture, size, frame rate, sound), *Switch*, add,
+  edit, remove, *Make default*. Every running HLS channel can add inputs, also one that was started with a single input.
+- **How a switch works** (`live_switch.py`): a second FFmpeg starts on the new input while the old one stays on air. When
+  it has a first segment in every rendition, the old one is stopped and the same playlists go on, with
+  `EXT-X-DISCONTINUITY` at the join and numbering that continues. No restart, same URL.
+- **Time:** one segment length plus the connection, usually 3 to 10 s with 2 s segments. Players add their own delay.
+- **If the new input gives nothing** (45 s plus two segments at most), the old one stays on air and the reason is shown.
+- **The output keeps its shape:** size, frame rate, codecs and audio format are those of the start. Another picture shape
+  gets borders. An input without sound sends silence. A channel that started without sound stays without it.
+- **Live inputs** leave out the new run's first segment (the old one was still showing those seconds), so viewers do not
+  fall behind. **Files** start from their beginning, which adds one segment of delay.
+- **Ad markers, captions and subtitles** come from the input on air. A running break ends with `CUE-IN` at the switch;
+  scheduled breaks keep their distance. An input without a subtitle track has empty subtitles.
+- **Overlays** stay on across the switch.
+- **Switch to the next input if this one fails** (off by default): when the input on air ends, fails or sends nothing for
+  30 s (or 5 segments), the next in the list takes over. Each is tried once. It does not switch back by itself.
+- **Start** and **Edit** begin with the default input. A service restart goes on with the one that was on air.
+- **CPU:** about double for the seconds of a switch. Inputs that are not on air cost nothing.
+- Not possible: RTMP re-stream output, exact-frame or synchronised switching, fades.
+
+| Call | Does |
+|---|---|
+| `inputs`, `default_input`, `auto_switch` in a start or update | `inputs: [{id, name, url, type, loop}]`. Without them, `input_url` works as before |
+| `GET`, `PUT /api/live/<id>/inputs` | The list, the input on air, a switch in progress; change the list |
+| `POST /api/live/<id>/inputs/switch` | `{"input": id}`, or `{"cancel": true}` |
+| `POST /api/live/inputs/check` | `{url, type}`: what the input is, and a picture |
+
 ### Validate
 
 Validate reads the input with a GET that stops after the first bytes. Some origins answer HEAD with 404 for playlists
@@ -158,6 +190,10 @@ that play fine. For a master, its top variant is checked too.
 | ST2  | Service restart resumes the subtitle track; Edit removes it                              | PASS |
 | ST3  | Closed captions converted to a subtitle track, looped input, inserted breaks             | PASS |
 | ST4  | MediaPackage ingest with a subtitle track (stub)                                         | PASS |
+| IN0  | In a browser: three inputs in the form, check, switch, add on air, dead input, auto-switch when the source dies | PASS |
+| IN1  | Switches between HLS, SRT and file with a player watching: no error, no stall, no dropped frame | PASS |
+| IN2  | MediaPackage (stub): one playlist, one discontinuity, SCTE-35 in every segment, scheduled breaks go on | PASS |
+| IN3  | Service restart goes on with the input on air; Start begins with the default             | PASS |
 | Real | A public stitched channel for 6.5 minutes: input and output pictures compared at 5 points, 0 frames apart | PASS |
 | hls.js | Output with cuts at breaks and subtitles: no errors, one continuous buffer, all lines   | PASS |
 
