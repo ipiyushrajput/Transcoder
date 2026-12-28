@@ -256,6 +256,11 @@ def test_an_input_without_a_subtitle_track_is_refused(env, tmp_path, origin):
     assert not r["success"] and "no subtitle track" in r["error"]
 
 
+def test_an_unreachable_input_is_not_blamed_on_its_subtitles(env, tmp_path, origin):
+    r, _ = _run(env, tmp_path, origin[0] + "/gone.m3u8", subtitles={"mode": "input"})
+    assert not r["success"] and "could not be read" in r["error"]
+
+
 def test_command_is_unchanged_without_the_new_options():
     from live_transcoder import build_live_hls_command
     v = [{"name": "360p", "width": 640, "height": 360, "video_bitrate": 1}]

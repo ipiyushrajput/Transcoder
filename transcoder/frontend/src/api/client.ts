@@ -153,6 +153,8 @@ export const api = {
   /** Updates an EXISTING channel in place (same channel_id) — never creates a duplicate. */
   updateLive: (payload: LiveFormPayload & { channel_id: string; auto_start?: boolean }) =>
     post<StartResult & { was_running: boolean }>('/live/update', payload),
+  /** Starts a stopped channel again with its saved settings. */
+  startChannel: (channelId: string) => post<StartResult>(`/live/${encodeURIComponent(channelId)}/start`, {}),
   stopLive: (channelId: string) => post<{ message: string }>('/live/stop', { channel_id: channelId }),
   liveStatus: (channelId: string) => request<LiveStatus>(`/live/status/${encodeURIComponent(channelId)}`),
   /** Starts ('out') or ends ('in') an ad break on the next segment. */

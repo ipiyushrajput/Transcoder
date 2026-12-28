@@ -10,9 +10,11 @@ logged and stored with the job.
 Frame-rate normalisation and frame-exact clip cuts are ported from AI-Transcoder
 (``hls_toolkit/ffmpeg_wrapper.py``, SDK v2.3 / v2.7 rules).
 """
+import contextlib
 import json
 import re
 import subprocess
+import threading
 from fractions import Fraction
 from typing import Any, Dict, List, Optional
 
@@ -156,12 +158,30 @@ def _rotation(stream: dict) -> int:
         return 0
 
 
+_limit = threading.local()
+
+
+@contextlib.contextmanager
+def probe_limit(seconds: float):
+    """Inside this block (this thread only) an ffprobe read waits at most `seconds`."""
+    _limit.seconds = seconds
+    try:
+        yield
+    finally:
+        _limit.seconds = None
+
+
+def _probe_timeout() -> float:
+    usual = get_settings().ffprobe_timeout_seconds
+    return min(usual, getattr(_limit, "seconds", None) or usual)
+
+
 def _first_frame_interlaced(url: str) -> Optional[bool]:
     s = get_settings()
     cmd = [s.ffprobe_path, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
            "-show_entries", "frame=interlaced_frame,top_field_first", "-of", "json", url]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=s.ffprobe_timeout_seconds)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=_probe_timeout())
         frames = json.loads(r.stdout or "{}").get("frames") or []
         if not frames or "interlaced_frame" not in frames[0]:
             return None
@@ -178,7 +198,7 @@ def detect_closed_captions(url: str, frames: int = 60) -> Optional[bool]:
     cmd = [s.ffprobe_path, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+#{int(frames)}",
            "-show_entries", "frame=side_data_list:side_data=side_data_type", "-of", "json", url]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=s.ffprobe_timeout_seconds)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=_probe_timeout())
         data = json.loads(r.stdout or "{}")
     except (subprocess.SubprocessError, OSError, ValueError, TypeError):
         return None
@@ -200,10 +220,10 @@ def probe_media(url: str, detect_interlace: bool = True) -> Dict[str, Any]:
         cmd += ["-analyzeduration", "5000000", "-probesize", "5000000"]
     cmd.append(url)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=s.ffprobe_timeout_seconds)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=_probe_timeout())
         data = json.loads(r.stdout or "{}")
     except subprocess.TimeoutExpired:
-        raise ResolveError(f"ffprobe timed out after {s.ffprobe_timeout_seconds}s reading the input")
+        raise ResolveError(f"no answer within {_probe_timeout():g} s")
     except (OSError, ValueError) as e:
         raise ResolveError(f"ffprobe could not read the input: {e}")
     streams = data.get("streams") or []

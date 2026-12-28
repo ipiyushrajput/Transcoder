@@ -202,7 +202,7 @@ def reconcile_jobs(settings, session_factory, start_live=None) -> dict:
                 job.error_message = INTERRUPTED
                 job.error_stage = "INTERRUPTED"
                 counts["vod_failed"] += 1
-            elif settings.resume_live and job.status == "RUNNING":
+            elif settings.resume_live:                  # on air, or being started
                 variants = db.query(JobVariant).filter(JobVariant.job_id == job.job_id).all()
                 to_resume.append((job.job_id, job.name, _live_config_from_job(job, variants)))
             else:

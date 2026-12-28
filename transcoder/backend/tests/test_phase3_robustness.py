@@ -228,6 +228,17 @@ def test_reconcile_stops_live_when_resume_disabled(tmp_path, db):
     assert _status(db, "live-2")[0] == "STOPPED"
 
 
+def test_a_channel_that_was_starting_is_started_again(tmp_path, db, monkeypatch):
+    import lifecycle
+    import routes.live_routes as lr
+    monkeypatch.setattr(lr, "_update_live_status_in_db", lambda *a, **k: None)
+    _add(db, job_id="live-4", type="LIVE", status="PENDING")
+    started = []
+    s = make_settings(tmp_path, resume_live=True)
+    counts = lifecycle.reconcile_jobs(s, db, start_live=lambda cfg, **k: started.append(cfg) or {"success": True})
+    assert counts["live_resumed"] == 1 and started[0]["channel_id"] == "live-4"
+
+
 def test_failed_resume_marks_channel_failed(tmp_path, db, monkeypatch):
     import lifecycle
     import routes.live_routes as lr

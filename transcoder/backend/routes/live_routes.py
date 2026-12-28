@@ -8,64 +8,14 @@ from routes.vod_routes import _variant_row
 from input_validator import validate_input_url, parse_probe_info
 from live_transcoder import (start_live_channel, stop_live_channel, get_live_channel_status,
                              list_active_live_channels, get_live_preview, live_cue, live_overlays_of,
-                             set_live_overlays, LIVE_OPTION_KEYS)
+                             set_live_overlays, cancel_start, LIVE_OPTION_KEYS)
 import json
+import time
 from config import get_settings
 from safety import check_job_urls, check_s3_destination, confine_output_path, ensure_free_space, UnsafeRequest
 from av1_utils import validate_av1_variants
 
 live_bp = Blueprint("live", __name__, url_prefix="/api/live")
-
-
-def _save_live_job_to_db(channel_config: dict, channel_id: str, playback_url: str,
-                         pid: int = None):
-    db = get_db()
-    if not db:
-        return
-    try:
-        job = Job(
-            job_id=channel_id,
-            type="LIVE",
-            status="RUNNING",
-            name=channel_config.get("name", channel_id),
-            input_url=channel_config.get("input_url"),
-            input_type=channel_config.get("input_type"),
-            output_type=channel_config.get("output_type", "HLS"),
-            output_destination=channel_config.get("output_destination", "LOCAL"),
-            s3_bucket=channel_config.get("s3_bucket"),
-            s3_path=channel_config.get("s3_path"),
-            s3_cloudfront_domain=channel_config.get("s3_cloudfront_domain"),
-            local_path=channel_config.get("local_path"),
-            mediapackage_url=channel_config.get("mediapackage_url"),
-            mediapackage_user=channel_config.get("mediapackage_user"),
-            mediapackage_password=channel_config.get("mediapackage_password"),
-            rtmp_output_url=channel_config.get("rtmp_output_url"),
-            master_filename=channel_config.get("master_filename", "live"),
-            segment_length=channel_config.get("segment_length", 4),
-            hls_list_size=channel_config.get("hls_list_size", 6),
-            hls_flags=channel_config.get("hls_flags"),
-            preset=channel_config.get("preset", "ultrafast"),
-            loop_input=bool(channel_config.get("loop_input", False)),
-            playback_url=playback_url,
-            options_json=json.dumps({k: channel_config[k] for k in LIVE_OPTION_KEYS
-                                     if k in channel_config}),
-            # Recorded here, not by the start callback: the callback fires before this row
-            # exists. The startup reconcile uses it to stop an FFmpeg a crash left behind.
-            process_pid=pid,
-            started_at=datetime.utcnow(),
-        )
-        db.add(job)
-        db.flush()
-
-        for v in channel_config.get("variants", []):
-            db.add(_variant_row(channel_id, v))
-
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        logging.error(f"DB save live channel failed: {e}")
-    finally:
-        close_db(db)
 
 
 def _update_live_status_in_db(channel_id: str, status: str, pid: int = None, error_message: str = None):
@@ -75,6 +25,8 @@ def _update_live_status_in_db(channel_id: str, status: str, pid: int = None, err
     try:
         job = db.query(Job).filter(Job.job_id == channel_id).first()
         if job:
+            if status == "RUNNING" and job.status != "RUNNING":     # not a loop restart
+                job.started_at, job.completed_at, job.error_message = datetime.utcnow(), None, None
             job.status = status
             if pid is not None:
                 job.process_pid = pid
@@ -143,7 +95,6 @@ def _build_channel_config(data: dict, channel_id: str) -> dict:
 
 
 def _not_over(items: list) -> list:
-    import time
     import overlays
     now = time.time()
     return [it for it in items if not (isinstance(it, dict) and not it.get("all_time")
@@ -240,6 +191,108 @@ def _validate_channel_request(data: dict):
     return None, None
 
 
+# ---------------------------------------------------------------------------- starting ---
+# Every start (new channel, edit, Start button) goes the same way: the settings are saved with
+# status PENDING ("Starting"), and a background thread reads the input and launches FFmpeg. An
+# input that does not answer can take a minute, longer than a browser waits: the request then
+# answers "starting" and the row tells how it went.
+START_WAIT_SECONDS = 20
+STILL_STARTING = "This channel is still starting. Wait a moment, or stop it first."
+
+
+class _Start:
+    def __init__(self):
+        self.cancelled, self.done = threading.Event(), threading.Event()
+        self.result = {}
+
+
+_starting = {}                       # channel_id -> _Start
+_starting_guard = threading.Lock()
+
+
+def _reserve(channel_id: str):
+    """(_Start, None, None), or (None, message, status). Channels still starting count."""
+    cap = get_settings().max_live_channels
+    with _starting_guard:
+        if channel_id in _starting:
+            return None, STILL_STARTING, 409
+        active = [c.get("channel_id") for c in list_active_live_channels()]
+        others = sum(1 for c in active if c != channel_id) + sum(1 for c in _starting if c not in active)
+        if others >= cap:
+            return None, f"The maximum of {cap} live channels is already running. Stop one first.", 429
+        _starting[channel_id] = start = _Start()
+        return start, None, None
+
+
+def _release(channel_id: str, start: _Start) -> None:
+    with _starting_guard:
+        if _starting.get(channel_id) is start:
+            del _starting[channel_id]
+
+
+def _run_start(start: _Start, cfg: dict, stop_first: bool) -> None:
+    channel_id = cfg["channel_id"]
+    try:
+        if stop_first and not start.cancelled.is_set():
+            stopped = stop_live_channel(channel_id)
+            if not stopped.get("success"):
+                # Not fatal: the process may already be gone (e.g. after a restart of the API).
+                logging.warning(f"Live restart: stop for {channel_id} reported: {stopped.get('error')}")
+        result = start_live_channel(cfg, db_update_callback=_update_live_status_in_db, cancelled=start.cancelled)
+    except Exception as e:
+        logging.exception(f"Live channel {channel_id} could not start")
+        result = {"success": False, "error": f"The start failed ({type(e).__name__}); see the server log."}
+    try:
+        if not result.get("cancelled") and not start.cancelled.is_set():
+            _record_start(channel_id, result)
+    finally:
+        start.result = result
+        _release(channel_id, start)
+        start.done.set()
+
+
+def _record_start(channel_id: str, result: dict) -> None:
+    db = get_db()
+    if db is None:
+        return
+    try:
+        job = db.query(Job).filter(Job.job_id == channel_id).first()
+        if job is None:
+            return
+        if result.get("success"):
+            job.playback_url = result.get("playback_url") or job.playback_url
+            # start_live_channel reported RUNNING itself; a run that has ended since stays ended.
+            if job.status == "PENDING":
+                job.status, job.started_at, job.process_pid = "RUNNING", datetime.utcnow(), result.get("pid")
+        else:
+            job.status, job.completed_at = "FAILED", datetime.utcnow()
+            job.error_message = f"Could not start: {result.get('error')}"[-8000:]
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logging.error(f"DB save of a live start failed: {e}")
+    finally:
+        close_db(db)
+
+
+def _launch(start: _Start, cfg: dict, message: str, stop_first: bool = False, **extra):
+    """Start in the background and wait a little: most starts, and most errors, take seconds."""
+    channel_id = cfg["channel_id"]
+    threading.Thread(target=_run_start, args=(start, cfg, stop_first), daemon=True,
+                     name=f"live-start-{channel_id[:8]}").start()
+    if not start.done.wait(START_WAIT_SECONDS):
+        return jsonify({"message": "The input is slow to answer; the channel is still starting.",
+                        "channel_id": channel_id, "status": "PENDING", **extra}), 202
+    result = start.result
+    if start.cancelled.is_set() or result.get("cancelled"):
+        return jsonify({"message": "The channel was stopped before it started.", "channel_id": channel_id,
+                        "status": "STOPPED", **extra}), 200
+    if not result.get("success"):
+        return jsonify({"error": result.get("error", "Failed to start channel")}), 500
+    return jsonify({"message": message, "channel_id": channel_id, "status": "RUNNING",
+                    "playback_url": result.get("playback_url"), **extra}), 200
+
+
 @live_bp.route("/start", methods=["POST"])
 def start_channel():
     data = request.get_json(silent=True)
@@ -248,28 +301,90 @@ def start_channel():
     if err:
         return jsonify({"error": err}), code
 
-    cap = get_settings().max_live_channels
-    if len(list_active_live_channels()) >= cap:
-        return jsonify({"error": f"The maximum of {cap} live channels is already running. "
-                                 f"Stop one first."}), 429
-
     channel_id = str(uuid.uuid4())
-    channel_config = _build_channel_config(data, channel_id)
+    start, err, code = _reserve(channel_id)
+    if err:
+        return jsonify({"error": err}), code
+    cfg = _build_channel_config(data, channel_id)
+    # Saved before it starts: a request that is given up on leaves a channel that can be seen
+    # and stopped, not a second one writing to the same place.
+    db = get_db()
+    try:
+        if db is None:
+            raise RuntimeError("no database")
+        job = Job(job_id=channel_id, type="LIVE")
+        db.add(job)
+        _apply_config_to_job(db, job, cfg, "", "PENDING")
+        db.commit()
+    except Exception as e:
+        _release(channel_id, start)
+        if db is not None:
+            db.rollback()
+        logging.error(f"DB save live channel failed: {e}")
+        return jsonify({"error": "The channel could not be saved, so it was not started."}), 503
+    finally:
+        if db is not None:
+            close_db(db)
 
-    result = start_live_channel(channel_config, db_update_callback=_update_live_status_in_db)
+    response, status = _launch(start, cfg, "Live channel started successfully")
+    if status == 500:
+        _forget_failed(channel_id)         # the form shows why, and is still filled in
+    return response, status
 
-    if not result["success"]:
-        return jsonify({"error": result.get("error", "Failed to start channel")}), 500
 
-    _save_live_job_to_db(channel_config, channel_id, result.get("playback_url", ""),
-                         result.get("pid"))
+def _forget_failed(channel_id: str) -> None:
+    db = get_db()
+    if db is None:
+        return
+    try:
+        job = db.query(Job).filter(Job.job_id == channel_id, Job.status == "FAILED").first()
+        if job:
+            db.delete(job)
+            db.commit()
+    except Exception as e:
+        db.rollback()
+        logging.error(f"DB cleanup of a failed start: {e}")
+    finally:
+        close_db(db)
 
-    return jsonify({
-        "message": "Live channel started successfully",
-        "channel_id": channel_id,
-        "status": "RUNNING",
-        "playback_url": result.get("playback_url"),
-    }), 200
+
+@live_bp.route("/<channel_id>/start", methods=["POST"])
+def start_existing_channel(channel_id):
+    """Start a stopped channel again: same id, same saved settings."""
+    from lifecycle import _live_config_from_job
+    db = get_db()
+    if db is None:
+        return jsonify({"error": "Database unavailable"}), 503
+    start = None
+    try:
+        job = db.query(Job).filter(Job.job_id == channel_id).first()
+        if not job:
+            return jsonify({"error": "Live channel not found"}), 404
+        if job.type != "LIVE":
+            return jsonify({"error": "Only live channels can be started again. Clone a VOD job instead."}), 400
+        if channel_id in {c.get("channel_id") for c in list_active_live_channels()}:
+            return jsonify({"message": "The channel is already running.", "channel_id": channel_id,
+                            "status": "RUNNING", "playback_url": job.playback_url}), 200
+        variants = db.query(JobVariant).filter(JobVariant.job_id == channel_id).all()
+        cfg = _live_config_from_job(job, variants)
+        err, code = _validate_channel_request(cfg)
+        if err:
+            return jsonify({"error": err}), code
+        start, err, code = _reserve(channel_id)
+        if err:
+            return jsonify({"error": err}), code
+        job.status, job.error_message, job.process_pid = "PENDING", None, None
+        job.started_at = job.completed_at = None
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        if start:
+            _release(channel_id, start)
+        logging.exception("Live start failed")
+        return jsonify({"error": f"The start failed ({type(e).__name__}); see the server log."}), 500
+    finally:
+        close_db(db)
+    return _launch(start, cfg, "Live channel started")
 
 
 @live_bp.route("/stop", methods=["POST"])
@@ -279,6 +394,11 @@ def stop_channel():
     channel_id = data.get("channel_id", "").strip()
     if not channel_id:
         return jsonify({"error": "channel_id is required"}), 400
+
+    with _starting_guard:
+        start = _starting.pop(channel_id, None)
+    if start is not None:
+        cancel_start(start.cancelled)          # from here it is either running, or never will be
 
     result = stop_live_channel(channel_id, db_update_callback=_update_live_status_in_db)
     if not result["success"]:
@@ -292,7 +412,8 @@ def stop_channel():
                     job.status = "STOPPED"
                     job.completed_at = datetime.utcnow()
                     db.commit()
-                    return jsonify({"message": "Channel was not running; marked stopped",
+                    return jsonify({"message": "The start was cancelled" if start is not None else
+                                    "Channel was not running; marked stopped",
                                     "channel_id": channel_id}), 200
             except Exception:
                 db.rollback()
@@ -362,7 +483,6 @@ def put_overlays(channel_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("overlays"), list):
         return jsonify({"error": "overlays must be a list"}), 400
-    import time
     import overlays
     now = time.time()
     items = _not_over(data["overlays"])        # overlays that are over need no more checks
@@ -421,9 +541,8 @@ def _apply_config_to_job(db, job: Job, cfg: dict, playback_url: str, status: str
     if playback_url:
         job.playback_url = playback_url
     job.error_message = None
-    if status == "RUNNING":
-        job.started_at = datetime.utcnow()
-        job.completed_at = None
+    if status == "PENDING":
+        job.started_at = job.completed_at = None      # of the previous run
 
     # Replace the variant set wholesale — an edit may add/remove rungs.
     db.query(JobVariant).filter(JobVariant.job_id == job.job_id).delete()
@@ -431,40 +550,14 @@ def _apply_config_to_job(db, job: Job, cfg: dict, playback_url: str, status: str
         db.add(_variant_row(job.job_id, v))
 
 
-_update_locks = {}
-_update_locks_guard = threading.Lock()
-
-
 @live_bp.route("/update", methods=["POST"])
 def update_channel():
-    """One update per channel at a time: two overlapping edits would both start FFmpeg and
-    the first would no longer be tracked."""
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify({"error": "The request body must be a JSON object."}), 400
-    channel_id = str(body.get("channel_id") or "").strip()
-    with _update_locks_guard:
-        lock = _update_locks.setdefault(channel_id, threading.Lock())
-    if not lock.acquire(blocking=False):
-        return jsonify({"error": "This channel is already being updated."}), 409
-    try:
-        return _update_channel()
-    finally:
-        lock.release()
-        with _update_locks_guard:
-            _update_locks.pop(channel_id, None)
+    """Update an EXISTING live channel in place, never a duplicate.
 
-
-def _update_channel():  # noqa: C901
-    """Update an EXISTING live channel in place — never create a duplicate.
-
-    Flow:
-      1. Look up the job by channel_id (404 if unknown).
-      2. If it is currently running, stop that process first so the new
-         settings are applied to a clean slate.
-      3. Overwrite the job row + variants, keeping the same job_id.
-      4. Restart (was running) or start (was stopped) that same channel_id,
-         unless auto_start=false, in which case only the config is saved.
+    1. Look up the job by channel_id (404 if unknown).
+    2. Save the edited settings on it, so they are kept even when the start fails.
+    3. Stop it if it runs, then start it again under the same id (see _launch), unless
+       auto_start=false: then the settings are only saved, and a running channel is stopped.
     """
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -480,69 +573,47 @@ def _update_channel():  # noqa: C901
     db = get_db()
     if db is None:
         return jsonify({"error": "Database unavailable"}), 503
+    start = None
+    auto_start = bool(data.get("auto_start", True))
     try:
         job = db.query(Job).filter(Job.job_id == channel_id).first()
         if not job:
             return jsonify({"error": "Live channel not found"}), 404
         if job.type != "LIVE":
             return jsonify({"error": "Only LIVE channels can be edited"}), 400
+        # One change per channel at a time: two would both start FFmpeg, and the first would
+        # no longer be tracked.
+        start, err, code = _reserve(channel_id)
+        if err and (auto_start or code == 409):
+            return jsonify({"error": err}), code
 
         was_running = job.status == "RUNNING"
-        auto_start = bool(data.get("auto_start", True))
-        running_here = channel_id in {c.get("channel_id") for c in list_active_live_channels()}
-        if auto_start and not running_here:
-            cap = get_settings().max_live_channels
-            if len(list_active_live_channels()) >= cap:
-                return jsonify({"error": f"The maximum of {cap} live channels is already "
-                                         f"running. Stop one first."}), 429
-
-        # 1) Stop the existing process before changing anything.
-        if was_running:
-            stop_result = stop_live_channel(channel_id)
-            if not stop_result.get("success"):
-                # Not fatal: the process may already be gone (e.g. after a
-                # restart of the API). Log and continue with the update.
-                logging.warning(
-                    f"Live update: stop for {channel_id} reported: {stop_result.get('error')}")
-
-        channel_config = _build_channel_config(data, channel_id)
+        cfg = _build_channel_config(data, channel_id)
         # The password is write-only in the UI: blank on an edit means "keep the stored one".
-        if not channel_config.get("mediapackage_password") and job.mediapackage_password:
-            channel_config["mediapackage_password"] = job.mediapackage_password
+        if not cfg.get("mediapackage_password") and job.mediapackage_password:
+            cfg["mediapackage_password"] = job.mediapackage_password
 
-        # 2) Start again under the SAME channel_id when appropriate.
-        result = {"success": True}
-        playback_url = job.playback_url or ""
-        if auto_start:
-            result = start_live_channel(channel_config,
-                                        db_update_callback=_update_live_status_in_db)
-            if not result.get("success"):
-                # The old run is stopped and the new one did not start: say so on the row,
-                # so it can be stopped, edited again or deleted.
-                job.status = "FAILED"
+        if not auto_start:
+            if was_running:
+                stop_live_channel(channel_id)
+            status = "STOPPED" if was_running else job.status
+            _apply_config_to_job(db, job, cfg, "", status)
+            if was_running:
                 job.completed_at = datetime.utcnow()
-                job.error_message = f"Restart after edit failed: {result.get('error')}"[-8000:]
-                db.commit()
-                return jsonify({"error": result.get("error", "Failed to restart channel")}), 500
-            playback_url = result.get("playback_url", playback_url)
+            db.commit()
+            if start:
+                _release(channel_id, start)
+            return jsonify({"message": "Live channel updated", "channel_id": channel_id, "status": status,
+                            "was_running": was_running, "playback_url": job.playback_url or ""}), 200
 
-        # 3) Persist the edited config onto the existing row.
-        new_status = "RUNNING" if auto_start else (job.status if not was_running else "STOPPED")
-        _apply_config_to_job(db, job, channel_config, playback_url, new_status,
-                             result.get("pid") if auto_start else None)
+        _apply_config_to_job(db, job, cfg, "", "PENDING")
         db.commit()
-
-        return jsonify({
-            "message": "Live channel updated" + (" and restarted" if auto_start else ""),
-            "channel_id": channel_id,
-            "status": new_status,
-            "was_running": was_running,
-            "playback_url": playback_url,
-        }), 200
     except Exception as e:
         db.rollback()
-        logging.error(f"Live update failed: {e}")
+        if start:
+            _release(channel_id, start)
         logging.exception("Live update failed")
         return jsonify({"error": f"The update failed ({type(e).__name__}); see the server log."}), 500
     finally:
         close_db(db)
+    return _launch(start, cfg, "Live channel updated and restarted", stop_first=was_running, was_running=was_running)

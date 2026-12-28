@@ -19,7 +19,7 @@ describe('status chips', () => {
   })
   it('offers each type its own filters', () => {
     expect(STATUSES.VOD.map((s) => statusLabel(s, 'VOD'))).toEqual(['In progress', 'Queued', 'Completed', 'Failed', 'Cancelled'])
-    expect(STATUSES.LIVE.map((s) => statusLabel(s, 'LIVE'))).toEqual(['Running', 'Stopped', 'Completed', 'Failed'])
+    expect(STATUSES.LIVE.map((s) => statusLabel(s, 'LIVE'))).toEqual(['Running', 'Starting', 'Stopped', 'Completed', 'Failed'])
   })
   it('names pipeline stages in words', () => {
     expect(stageLabel('PACKAGING_HLS')).toBe('packaging')

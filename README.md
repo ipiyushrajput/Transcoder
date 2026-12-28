@@ -427,14 +427,28 @@ Request body (representative):
 }
 ```
 
-Response `202`:
-```json
-{ "job_id": "..." }
-```
+The channel is saved with status `PENDING` ("Starting"), then started in the background. The
+request waits up to 20 s for it:
+
+| Answer | Meaning |
+|---|---|
+| `200` | On air: `channel_id`, `status: RUNNING`, `playback_url` |
+| `202` | The input is slow and the channel is still starting; its row ends as RUNNING or FAILED |
+| `500` | It could not start; `error` says why. Nothing is kept of a new channel |
+| `409` | This channel is still starting |
+| `429` | The channel limit is reached (channels that are starting count) |
+
+An input that does not answer is given up on after 30 s per read.
+
+#### POST /api/live/:channel_id/start
+
+Starts a stopped, completed or failed channel again: same id, same saved settings (the stored
+MediaPackage password included; overlays whose time has passed are left out). Same answers as
+above. A channel that is already running is left as it is.
 
 #### POST /api/live/stop
 
-Same contract as `POST /api/vod/stop`.
+Body: `{"channel_id": "..."}`. Also cancels a channel that is still starting.
 
 ### Common Endpoints
 
@@ -824,9 +838,9 @@ The Jobs page lists VOD jobs and live channels in separate tabs (`/jobs?type=vod
 creates a duplicate:
 
 1. Look up the job by `channel_id` (404 if unknown; 400 if it is a VOD job).
-2. If it is running, stop that process first so new settings apply cleanly.
-3. Overwrite the job row and **replace** its variant ladder, keeping the same
-   `job_id`.
+2. Overwrite the job row and **replace** its variant ladder, keeping the same
+   `job_id`. The settings are saved before the start, so a failed start keeps them.
+3. If it is running, stop that process so new settings apply cleanly.
 4. Restart (was running) or start (was stopped) that same `channel_id`.
 
 `auto_start: false` saves the configuration without launching. The Jobs table's

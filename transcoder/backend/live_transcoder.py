@@ -634,9 +634,23 @@ def build_live_rtmp_passthrough_command(
     return cmd
 
 
-def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
+# Held from the last "was it cancelled?" check until the channel is registered, so a stop
+# either prevents the start or finds the channel (see cancel_start).
+_launch_lock = threading.Lock()
+LIVE_PROBE_SECONDS = 30          # per ffprobe read of a live input that does not answer
+
+
+def cancel_start(event: threading.Event) -> None:
+    """Cancel a start_live_channel call that was given `event` as `cancelled`."""
+    with _launch_lock:
+        event.set()
+
+
+def start_live_channel(channel_config: dict, db_update_callback=None,
+                       cancelled: Optional[threading.Event] = None) -> dict:
     """
-    Start a live transcoding channel.
+    Start a live transcoding channel. Reading a slow input can take a minute; a set
+    `cancelled` event stops it from launching: {"success": False, "cancelled": True}.
     channel_config keys:
         channel_id, name, input_url, input_type,
         output_type (HLS/RTMP), output_destination (S3/LOCAL/MEDIAPACKAGE),
@@ -710,6 +724,10 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         sub_track = live_subtitles.pick_track(resolution.get("renditions"), sub_cfg["language"])
         if sub_track is None:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+            if resolution.get("error"):
+                logging.error(f"[LIVE:{name}] {resolution['error']}")
+                return {"success": False, "error": "The input playlist could not be read, so its subtitle track "
+                                                   "was not found. Check that the input is up."}
             return {"success": False, "error": "The input has no subtitle track. Use the URL of an HLS master "
                                                "playlist that lists one, or convert its closed captions."}
         logging.info(f"[LIVE:{name}] Input subtitles: {sub_track.get('name')} ({sub_track.get('language')})")
@@ -757,10 +775,11 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             # The ingest URL names the channel's master playlist (…/channel).
             master_filename = target["stem"]
         try:
-            resolved = resolve_live_params(channel_config, source_url,
-                                           log=lambda m: logging.info(f"[LIVE:{name}] {m}"),
-                                           audio_url=audio_url,
-                                           force_probe=passthrough and _carries_ts(source_url, input_type))
+            with media.probe_limit(LIVE_PROBE_SECONDS):
+                resolved = resolve_live_params(channel_config, source_url,
+                                               log=lambda m: logging.info(f"[LIVE:{name}] {m}"),
+                                               audio_url=audio_url,
+                                               force_probe=passthrough and _carries_ts(source_url, input_type))
         except (media.ResolveError, ValueError) as e:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {"success": False, "error": str(e)}
@@ -921,6 +940,17 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
     ff_cwd = output_dir if (output_type == "HLS" and (variants_use_av1(variants)
                                                       or adv_live.get("hls_segment_type") == "fmp4")) else None
     from logging_setup import rotate_channel_log
+    def undo():
+        _stop_watchers({"publisher": publisher, "cue_watcher": watcher, "inband": inband, "overlays": slots,
+                        "subtitles": subtitles})
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _channel_log_paths.pop(channel_id, None)
+
+    _launch_lock.acquire()
+    if _shutting_down.is_set() or (cancelled is not None and cancelled.is_set()):
+        _launch_lock.release()
+        undo()
+        return {"success": False, "cancelled": True, "error": "Stopped before it started."}
     try:
         os.makedirs(_LOGS_DIR, exist_ok=True)
         rotate_channel_log(log_path)
@@ -930,10 +960,8 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
             process = _spawn(ffmpeg_cmd, log_f, ff_cwd, slots, timeline)
     except Exception as e:
         logging.error(f"[LIVE:{name}] FFmpeg could not start: {e}")
-        _stop_watchers({"publisher": publisher, "cue_watcher": watcher, "inband": inband, "overlays": slots,
-                        "subtitles": subtitles})
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        _channel_log_paths.pop(channel_id, None)
+        _launch_lock.release()
+        undo()
         return {"success": False, "error": f"FFmpeg could not start: {e}"}
 
     lock = threading.Lock()
@@ -970,9 +998,11 @@ def start_live_channel(channel_config: dict, db_update_callback=None) -> dict:
         "timeline": timeline,
         "run": run,
     }
-
-    if db_update_callback:
-        db_update_callback(channel_id, "RUNNING", process.pid)
+    try:
+        if db_update_callback:
+            db_update_callback(channel_id, "RUNNING", process.pid)      # before a stop can write STOPPED
+    finally:
+        _launch_lock.release()
 
     _executor.submit(_monitor_live_channel, channel_id, db_update_callback)
 

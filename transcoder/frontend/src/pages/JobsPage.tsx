@@ -40,6 +40,7 @@ import {
   IconEdit,
   IconInfo,
   IconLogs,
+  IconPlay,
   IconRefresh,
   IconStop,
   IconTrash,
@@ -54,6 +55,9 @@ import { describeFps, describeGop, describeResolution } from '../lib/variant'
 const PER_PAGE = 15
 const HOUR = 3_600_000
 
+const isStarting = (job: Job) => job.type === 'LIVE' && job.status === 'PENDING'
+const canStart = (job: Job) => job.type === 'LIVE' && !['RUNNING', 'PENDING'].includes(job.status)
+
 export function JobsPage() {
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
@@ -67,7 +71,8 @@ export function JobsPage() {
   const jobs = useQuery({
     queryKey: ['jobs', { page, type, status }],
     queryFn: () => api.listJobs({ page, per_page: PER_PAGE, type, status }),
-    refetchInterval: HOUR,
+    // A channel that is starting is followed until it runs or fails.
+    refetchInterval: (q) => (q.state.data?.jobs.some(isStarting) ? 3000 : HOUR),
     refetchOnWindowFocus: false,
   })
   const health = useQuery({ queryKey: ['health'], queryFn: api.health, refetchInterval: HOUR })
@@ -91,6 +96,12 @@ export function JobsPage() {
     window.history.replaceState(null, '', pageUrl('jobs', { type: t.toLowerCase() }))
   }
 
+  // The tiles and tab counts change when a channel has finished starting.
+  const starting = jobs.data?.jobs.some(isStarting) ?? false
+  useEffect(() => {
+    if (!starting) void queryClient.invalidateQueries({ queryKey: ['jobs', 'summary'] })
+  }, [starting, queryClient])
+
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ['jobs'] })
     void queryClient.invalidateQueries({ queryKey: ['health'] })
@@ -113,6 +124,21 @@ export function JobsPage() {
     const what = job.type === 'LIVE' ? 'Stop live channel' : job.status === 'PENDING' ? 'Remove queued VOD job' : 'Cancel VOD job'
     if (!window.confirm(`${what} “${job.name}”?`)) return
     void run(job, 'Stopping', () => (job.type === 'VOD' ? api.stopVod(job.job_id) : api.stopLive(job.job_id)))
+  }
+  // The request answers once the channel runs, fails, or has taken 20 s. The row shows
+  // "Starting" meanwhile and can be stopped, so it is not held busy.
+  const start = async (job: Job) => {
+    setActionError('')
+    setBusy(job.job_id)
+    const shown = window.setTimeout(() => { setBusy(null); refresh() }, 700)
+    try {
+      await api.startChannel(job.job_id)
+    } catch (e) {
+      setActionError(`Starting “${job.name}” failed: ${(e as Error).message}`)
+    }
+    window.clearTimeout(shown)
+    setBusy(null)
+    refresh()
   }
   const retryUpload = (job: Job) =>
     void run(job, 'Retrying the upload of', () => api.retryUpload(job.job_id))
@@ -236,6 +262,7 @@ export function JobsPage() {
                           onLogs={() => setLogsJob(job)}
                           onClone={() => clone(job)}
                           onEdit={() => edit(job)}
+                          onStart={() => void start(job)}
                           onStop={() => stop(job)}
                           onDelete={() => remove(job)}
                           onRetryUpload={() => retryUpload(job)}
@@ -251,7 +278,7 @@ export function JobsPage() {
         </Card>
       </PageBody>
 
-      <JobDetailModal jobId={detailId} onClose={() => setDetailId(null)} />
+      <JobDetailModal jobId={detailId} onStart={(job) => void start(job)} onClose={() => setDetailId(null)} />
       <LogsModal job={logsJob} jobs={jobs.data?.jobs ?? []} onClose={() => setLogsJob(null)} />
     </>
   )
@@ -288,7 +315,9 @@ export function ProgressCell({ job, now = Date.now() }: { job: Job; now?: number
     const pct = typeof job.progress_pct === 'number' ? job.progress_pct : 0
     return <ProgressBar value={pct / 100} label={`${pct}% · ${stageLabel(job.stage) || 'encoding'}`} />
   }
-  if (job.status === 'PENDING') return <span className="text-small text-ink-muted">Queued</span>
+  if (job.status === 'PENDING') {
+    return <span className="text-small text-ink-muted">{job.type === 'LIVE' ? 'Reading the input' : 'Queued'}</span>
+  }
   const done = parseServerTime(job.completed_at)
   if (!done) return null
   return (
@@ -338,7 +367,7 @@ function IconAction({
 }
 
 function RowActions({
-  job, busy, onDetails, onLogs, onClone, onEdit, onStop, onDelete, onRetryUpload,
+  job, busy, onDetails, onLogs, onClone, onEdit, onStart, onStop, onDelete, onRetryUpload,
 }: {
   job: Job
   busy: boolean
@@ -346,13 +375,17 @@ function RowActions({
   onLogs: () => void
   onClone: () => void
   onEdit: () => void
+  onStart: () => void
   onStop: () => void
   onDelete: () => void
   onRetryUpload: () => void
 }) {
-  const running = job.status === 'RUNNING' || (job.type === 'VOD' && job.status === 'PENDING')
+  const running = job.status === 'RUNNING' || job.status === 'PENDING'
   return (
     <div className="flex justify-end gap-0.5">
+      {canStart(job) && (
+        <IconAction title="Start this channel" onClick={onStart} disabled={busy}><IconPlay size={16} /></IconAction>
+      )}
       <IconAction title="Details" onClick={onDetails}><IconInfo size={16} /></IconAction>
       <IconAction title="Logs" onClick={onLogs}><IconLogs size={16} /></IconAction>
       <IconAction title="Clone into a new job" onClick={onClone} disabled={busy}><IconClone size={16} /></IconAction>
@@ -392,7 +425,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   )
 }
 
-function JobDetailModal({ jobId, onClose }: { jobId: string | null; onClose: () => void }) {
+function JobDetailModal({ jobId, onStart, onClose }: { jobId: string | null; onStart: (job: Job) => void; onClose: () => void }) {
   const detail = useQuery({
     queryKey: ['job', jobId],
     queryFn: () => api.getJob(jobId!),
@@ -407,7 +440,16 @@ function JobDetailModal({ jobId, onClose }: { jobId: string | null; onClose: () 
       title={job?.name ?? 'Job details'}
       subtitle={jobId ? <span className="font-mono">{jobId}</span> : undefined}
       status={job ? <span className={STATUS_CHIP[job.status]}>{statusLabel(job.status, job.type)}</span> : undefined}
-      actions={job ? <CopyButton text={() => JSON.stringify(buildCopyConfig(job), null, 2)} label="Copy config" /> : undefined}
+      actions={job ? (
+        <>
+          {canStart(job) && (
+            <button type="button" className="btn-primary btn-sm" onClick={() => { onStart(job); onClose() }}>
+              <IconPlay size={14} /> Start channel
+            </button>
+          )}
+          <CopyButton text={() => JSON.stringify(buildCopyConfig(job), null, 2)} label="Copy config" />
+        </>
+      ) : undefined}
       onClose={onClose}
     >
       {detail.isLoading && <div className="flex justify-center py-10"><Spinner /></div>}
