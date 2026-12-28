@@ -812,10 +812,11 @@ ends, so the live output continues indefinitely. It is persisted on the job
 
 Live transcoding has no known end, so it has no meaningful completion
 percentage. `/api/jobs` returns `progress_pct: null` for every LIVE job and the
-UI renders **In Progress** (with uptime, and a LOOP chip when looping is active)
+UI renders **Running** (with uptime, and a LOOP chip when looping is active)
 instead of a progress bar. PENDING, STOPPED, FAILED and COMPLETED render as
 normal; a finished live channel shows "On air for" rather than a transcode
-duration. VOD jobs keep their percentage progress bar.
+duration. VOD jobs show **In progress** and keep their percentage progress bar.
+The Jobs page lists VOD jobs and live channels in separate tabs (`/jobs?type=vod|live`).
 
 ### Editing a Live channel
 

@@ -111,7 +111,10 @@ def test_jobs_summary_is_one_small_call(api):
     r = api.get("/api/jobs/summary")
     assert r.status_code == 200
     body = r.get_json()
-    assert set(body) == {"by_status", "vod_running", "vod_queued", "live_running"}
+    assert set(body) == {"by_status", "by_type", "vod_running", "vod_queued", "live_running"}
+    assert set(body["by_type"]) == {"VOD", "LIVE"}
+    total = sum(n for counts in body["by_type"].values() for n in counts.values())
+    assert total == sum(body["by_status"].values())
 
 
 # ----------------------------------------------------------------------- health ---

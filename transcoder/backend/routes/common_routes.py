@@ -228,7 +228,7 @@ def list_jobs():
         for j in jobs:
             d = _serialize_job(j, summary=True)
             # LIVE has no known end, so it never carries a completion
-            # percentage — the UI shows "In Progress" instead of a bar.
+            # percentage — the UI shows "Running" instead of a bar.
             if j.type == "LIVE":
                 d["progress_pct"] = None
                 if j.status == "RUNNING":
@@ -274,12 +274,17 @@ def jobs_summary():
     if db is None:
         return jsonify({"error": "Database unavailable"}), 503
     try:
-        by_status = dict(db.query(Job.status, func.count(Job.id)).group_by(Job.status).all())
+        rows = db.query(Job.type, Job.status, func.count(Job.id)).group_by(Job.type, Job.status).all()
     finally:
         close_db(db)
+    by_status, by_type = {}, {"VOD": {}, "LIVE": {}}
+    for kind, status, n in rows:
+        by_status[status] = by_status.get(status, 0) + n
+        by_type.setdefault(kind, {})[status] = n
     vod = list_active_vod_jobs()
     return jsonify({
         "by_status": by_status,
+        "by_type": by_type,
         "vod_running": sum(1 for j in vod if j.get("status") == "RUNNING"),
         "vod_queued": sum(1 for j in vod if j.get("status") == "PENDING"),
         "live_running": len(list_active_live_channels()),

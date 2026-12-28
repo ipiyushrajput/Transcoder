@@ -178,7 +178,7 @@ export function LivePage() {
         id = r.channel_id ?? ''
       }
       setSaved(true)
-      leaveForJobs(id)
+      leaveForJobs('live', id)
     } catch (e) {
       setSubmitError((e as Error).message)
     } finally {

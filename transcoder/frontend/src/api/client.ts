@@ -11,6 +11,7 @@ import type {
   HealthResponse,
   Job,
   JobDetail,
+  JobType,
   JobsPage,
   LiveFormPayload,
   LiveStatus,
@@ -109,7 +110,7 @@ export const api = {
   listJobs: (query: { page?: number; per_page?: number; type?: string; status?: string }) =>
     request<JobsPage>('/jobs', { query }),
   jobsSummary: () =>
-    request<{ by_status: Record<string, number>; vod_running: number; vod_queued: number; live_running: number }>(
+    request<{ by_status: Record<string, number>; by_type: Record<JobType, Record<string, number>>; vod_running: number; vod_queued: number; live_running: number }>(
       '/jobs/summary'),
   getJob: (jobId: string) => request<JobDetail>(`/jobs/${encodeURIComponent(jobId)}`),
   getJobLogs: (jobId: string, tail = 300, type: 'job' | 'ffmpeg' | 'error' = 'job') =>

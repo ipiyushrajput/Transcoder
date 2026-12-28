@@ -1,10 +1,10 @@
 /**
- * Jobs: every VOD job and live channel, newest first.
+ * Jobs: VOD jobs and live channels, each in its own tab, newest first.
  *
  * Loaded fresh on every visit (it is its own page), then refreshed hourly or with Refresh.
  * Logs of a running job refresh every 10 s while their dialog is open. Clone and Edit open
- * the VOD or Live page with the job id in the URL; a job just started arrives as ?new=<id>
- * and its row is highlighted.
+ * the VOD or Live page with the job id in the URL; a job just started arrives as
+ * ?type=<vod|live>&new=<id>: its tab is open and its row is highlighted.
  */
 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -32,6 +32,7 @@ import {
   ProgressBar,
   SegmentedControl,
   Spinner,
+  Tabs,
   cx,
 } from '../components/ui'
 import {
@@ -45,7 +46,7 @@ import {
   IconUpload,
 } from '../components/ui/icons'
 import { formatBitrate, formatDateTime, parseServerTime, secsToHMS, shortId } from '../lib/format'
-import { goTo, readParam } from '../lib/nav'
+import { goTo, jobTypeParam, pageUrl, readParam } from '../lib/nav'
 import { buildCopyConfig } from '../lib/prefill'
 import { STATUS_CHIP, STATUSES, stageLabel, statusLabel } from '../lib/status'
 import { describeFps, describeGop, describeResolution } from '../lib/variant'
@@ -56,7 +57,7 @@ const HOUR = 3_600_000
 export function JobsPage() {
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
-  const [type, setType] = useState<'' | JobType>('')
+  const [type, setType] = useState<JobType>(() => jobTypeParam(window.location.search))
   const [status, setStatus] = useState<'' | JobStatus>('')
   const [detailId, setDetailId] = useState<string | null>(null)
   const [logsJob, setLogsJob] = useState<Job | null>(null)
@@ -77,10 +78,18 @@ export function JobsPage() {
   const [fresh, setFresh] = useState<string | null>(() => readParam(window.location.search, 'new'))
   useEffect(() => {
     if (!fresh) return
-    window.history.replaceState(null, '', window.location.pathname)
+    window.history.replaceState(null, '', pageUrl('jobs', { type: type.toLowerCase() }))
     const t = window.setTimeout(() => setFresh(null), 6000)
     return () => window.clearTimeout(t)
-  }, [fresh])
+  }, [fresh]) // eslint-disable-line react-hooks/exhaustive-deps -- once, for the job that arrived
+
+  // The tab is kept in the address, so a reload or a shared link opens the same one.
+  const openTab = (t: JobType) => {
+    setType(t)
+    setStatus('')
+    setPage(1)
+    window.history.replaceState(null, '', pageUrl('jobs', { type: t.toLowerCase() }))
+  }
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ['jobs'] })
@@ -117,6 +126,11 @@ export function JobsPage() {
   const total = jobs.data?.total ?? 0
   const pages = Math.max(1, Math.ceil(total / PER_PAGE))
   const running = summary.data
+  const counts = summary.data?.by_type
+  const tabLabel = (t: JobType, text: string) => {
+    const n = counts && Object.values(counts[t] ?? {}).reduce((a, b) => a + b, 0)
+    return n === undefined ? text : `${text} (${n})`
+  }
 
   const pagination = total > PER_PAGE && (
     <Pagination
@@ -148,27 +162,23 @@ export function JobsPage() {
               : undefined} />
           <MetricTile label="Live on air" tone="clean" value={running?.live_running ?? ''}
             note={health.data ? `of ${health.data.limits.max_live_channels} allowed` : undefined} />
-          <MetricTile label="Completed" value={summary.data ? summary.data.by_status.COMPLETED ?? 0 : ''} />
-          <MetricTile label="Failed" tone={(summary.data?.by_status.FAILED ?? 0) > 0 ? 'pink' : 'default'} value={summary.data ? summary.data.by_status.FAILED ?? 0 : ''} />
+          <MetricTile label="Completed" note={type === 'LIVE' ? 'Live' : 'VOD'} value={counts ? counts[type].COMPLETED ?? 0 : ''} />
+          <MetricTile label="Failed" note={type === 'LIVE' ? 'Live' : 'VOD'}
+            tone={(counts?.[type].FAILED ?? 0) > 0 ? 'pink' : 'default'} value={counts ? counts[type].FAILED ?? 0 : ''} />
         </MetricRow>
 
         <Card>
-          <div className="flex flex-wrap items-center gap-4 px-5 py-4">
-            <div>
-              <p className="field-label">Type</p>
-              <SegmentedControl
-                ariaLabel="Filter by type"
-                value={type}
-                options={[{ value: '', label: 'All' }, { value: 'VOD', label: 'VOD' }, { value: 'LIVE', label: 'Live' }]}
-                onChange={(v) => { setType(v as '' | JobType); setPage(1) }}
-              />
-            </div>
+          <div className="px-5 pt-2">
+            <Tabs value={type} onChange={openTab}
+              tabs={[{ id: 'VOD', label: tabLabel('VOD', 'VOD') }, { id: 'LIVE', label: tabLabel('LIVE', 'Live') }]} />
+          </div>
+          <div className="px-5 py-4">
             <div>
               <p className="field-label">Status</p>
               <SegmentedControl
                 ariaLabel="Filter by status"
                 value={status}
-                options={[{ value: '', label: 'All' }, ...STATUSES.map((s) => ({ value: s, label: s.charAt(0) + s.slice(1).toLowerCase() }))]}
+                options={[{ value: '', label: 'All' }, ...STATUSES[type].map((s) => ({ value: s, label: statusLabel(s, type) }))]}
                 onChange={(v) => { setStatus(v as '' | JobStatus); setPage(1) }}
               />
             </div>
@@ -183,19 +193,18 @@ export function JobsPage() {
               <div className="flex justify-center py-12"><Spinner label="Loading jobs" /></div>
             ) : (jobs.data?.jobs.length ?? 0) === 0 ? (
               <EmptyState
-                title="No jobs"
-                detail={type || status ? 'Nothing matches these filters.' : undefined}
+                title={type === 'LIVE' ? 'No live channels' : 'No VOD jobs'}
+                detail={status ? 'Nothing matches this filter.' : undefined}
               />
             ) : (
               <table className="table table-hover table-compact">
                 <thead>
                   <tr>
                     <th>Channel</th>
-                    <th>Type</th>
                     <th>Status</th>
                     <th>Output</th>
                     <th>Created</th>
-                    <th>Progress / finished</th>
+                    <th>{type === 'LIVE' ? 'Uptime / ended' : 'Progress / finished'}</th>
                     <th className="text-right">Actions</th>
                   </tr>
                 </thead>
@@ -208,7 +217,6 @@ export function JobsPage() {
                           {shortId(job.job_id)} · {job.input_url}
                         </p>
                       </td>
-                      <td><span className={job.type === 'LIVE' ? 'chip-pink' : 'chip-blue'}>{job.type}</span></td>
                       <td><span className={STATUS_CHIP[job.status]}>{statusLabel(job.status, job.type)}</span></td>
                       <td className="whitespace-nowrap text-small text-ink-soft">
                         {job.output_type} → {job.output_destination}
@@ -270,7 +278,7 @@ export function ProgressCell({ job, now = Date.now() }: { job: Job; now?: number
       return (
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <LiveChip label="In progress" live />
+            <LiveChip label="Running" live />
             {job.loop_active && <span className="chip-violet">Loop</span>}
           </div>
           {started && <p className="font-mono text-micro text-ink-muted">Uptime {secsToHMS((now - started.getTime()) / 1000)}</p>}

@@ -18,9 +18,9 @@ const job = (over: Partial<Job>): Job => ({
 describe('ProgressCell', () => {
   const now = Date.parse('2026-12-07T11:01:01Z')
 
-  it('shows In progress with uptime — not a progress bar — for a running live channel', () => {
+  it('shows Running with uptime — not a progress bar — for a running live channel', () => {
     const html = renderToStaticMarkup(<ProgressCell job={job({ loop_active: true })} now={now} />)
-    expect(html).toContain('In progress')
+    expect(html).toContain('Running')
     expect(html).toContain('Uptime 01:01:01')
     expect(html).toContain('Loop')
     expect(html).not.toContain('role="progressbar"')

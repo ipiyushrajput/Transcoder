@@ -32,6 +32,11 @@ export function readParam(search: string, name: 'clone' | 'edit' | 'new'): strin
   return v && /^[\w-]{1,64}$/.test(v) ? v : null
 }
 
+/** The tab of the Jobs page that ?type=vod / ?type=live names (VOD when absent). */
+export function jobTypeParam(search: string): 'VOD' | 'LIVE' {
+  return new URLSearchParams(search).get('type')?.toLowerCase() === 'live' ? 'LIVE' : 'VOD'
+}
+
 /** Set once a form has been saved and the page is navigating away on purpose. */
 let leaving = false
 
@@ -46,10 +51,10 @@ export function guardUnsaved(dirty: boolean): () => void {
   return () => window.removeEventListener('beforeunload', onBeforeUnload)
 }
 
-/** Leave a form page for Jobs without the unsaved-input prompt (the job was just saved). */
-export function leaveForJobs(newJobId?: string): void {
+/** Leave a form page for its tab in Jobs without the unsaved-input prompt (the job was just saved). */
+export function leaveForJobs(type: 'vod' | 'live', newJobId?: string): void {
   // The listener added by guardUnsaved still holds the old "dirty" value: this flag tells it
   // the input was saved, so no "Leave site?" prompt appears after a job was created.
   leaving = true
-  goTo('jobs', { new: newJobId })
+  goTo('jobs', { type, new: newJobId })
 }

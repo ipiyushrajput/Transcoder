@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { formatBitrate, parseServerTime, secsToHMS } from './format'
-import { STATUS_CHIP, stageLabel, statusLabel } from './status'
+import { STATUS_CHIP, STATUSES, stageLabel, statusLabel } from './status'
 import { availableAv1Libraries, clampAv1Preset, pickAv1Default } from './av1'
 
 describe('status chips', () => {
@@ -10,12 +10,16 @@ describe('status chips', () => {
       STOPPED: 'chip-violet', PENDING: 'chip-neutral', CANCELLED: 'chip-violet',
     })
   })
-  it('says In progress for a running live channel, Running for VOD', () => {
-    expect(statusLabel('RUNNING', 'LIVE')).toBe('In progress')
-    expect(statusLabel('RUNNING', 'VOD')).toBe('Running')
+  it('says Running for a live channel, In progress for VOD', () => {
+    expect(statusLabel('RUNNING', 'LIVE')).toBe('Running')
+    expect(statusLabel('RUNNING', 'VOD')).toBe('In progress')
     expect(statusLabel('FAILED', 'VOD')).toBe('Failed')
     expect(statusLabel('PENDING', 'VOD')).toBe('Queued')
     expect(statusLabel('CANCELLED', 'VOD')).toBe('Cancelled')
+  })
+  it('offers each type its own filters', () => {
+    expect(STATUSES.VOD.map((s) => statusLabel(s, 'VOD'))).toEqual(['In progress', 'Queued', 'Completed', 'Failed', 'Cancelled'])
+    expect(STATUSES.LIVE.map((s) => statusLabel(s, 'LIVE'))).toEqual(['Running', 'Stopped', 'Completed', 'Failed'])
   })
   it('names pipeline stages in words', () => {
     expect(stageLabel('PACKAGING_HLS')).toBe('packaging')

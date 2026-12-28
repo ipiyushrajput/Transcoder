@@ -141,7 +141,7 @@ export function VodPage() {
         variants,
       })
       setSaved(true)
-      leaveForJobs(result.job_id)
+      leaveForJobs('vod', result.job_id)
     } catch (e) {
       setSubmitError((e as Error).message)
     } finally {
